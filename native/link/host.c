@@ -140,22 +140,66 @@ static const char link_env[] = "GODEBUG=fips140=off";
 static bool cancelled, workspace;
 static u32 pending_keys;
 static touchPosition pending_touch;
-static u64 last_ui_frame, last_ui_scan;
+// The UI owns the HID and GPU while linked. Go only exchanges bounded
+// snapshots and actions; it cannot hold a UI lock during SQL or network work.
+static Thread ui_thread;
+static LightLock ui_lock;
+static bool ui_stop, ui_ready, ui_opened, ui_snapshot;
+static LinkView ui_view;
+static uint8_t ui_photos[VIEW_AVATAR_SIZE];
+static uint32_t ui_action, ui_issued, ui_consumed, ui_snapshot_ack;
+static char ui_composed[121];
 static void scan_input(void) {
     hidScanInput();
     u32 keys=hidKeysDown(); pending_keys |= keys;
     if (keys & KEY_TOUCH) hidTouchRead(&pending_touch);
 }
-// Capture input and present cached frames while WASM waits or accesses SQL.
-// Consume input only when the guest can associate it with the current view.
-void link_ui_tick(void) {
-    if (!graphics_active) return;
-    u64 now=osGetTime();
-    if (now-last_ui_scan>=8) { scan_input(); last_ui_scan=now; }
-    if (now-last_ui_frame>=100) {
-        link_ui_redraw(); last_ui_frame=now;
+static void ui_worker(void *unused) {
+    (void)unused;
+    bool opened=link_ui_open();
+    LightLock_Lock(&ui_lock); ui_ready=true; ui_opened=opened; LightLock_Unlock(&ui_lock);
+    if (!opened) return;
+    LinkView view;
+    uint8_t photos[VIEW_AVATAR_SIZE];
+    uint32_t awaiting=0;
+    bool have_view=false;
+    while (true) {
+        bool changed=false, stop, available;
+        LightLock_Lock(&ui_lock);
+        stop=ui_stop; available=ui_action==0;
+        if (ui_snapshot) {
+            view=ui_view; memcpy(photos,ui_photos,sizeof photos);
+            ui_snapshot=false; changed=true; have_view=true;
+            if (awaiting == ui_snapshot_ack) awaiting=0;
+        }
+        LightLock_Unlock(&ui_lock);
+        if (stop) break;
+        if (changed) link_ui_draw(&view,photos);
+        hidScanInput();
+        touchPosition touch={0};
+        if (hidKeysHeld() & KEY_TOUCH) hidTouchRead(&touch);
+        if (have_view && available && !awaiting) {
+            uint32_t action=link_ui_input(hidKeysDown(),touch.px,touch.py);
+            if (action) changed=true;
+            if (action && action!=2048) {
+                LightLock_Lock(&ui_lock);
+                ui_action=action;
+                ++ui_issued;
+                if (action==16 || action==1024) link_ui_draft(ui_composed,sizeof ui_composed);
+                LightLock_Unlock(&ui_lock);
+                // Navigation must be acknowledged with the next snapshot before
+                // another action can refer to its row indices.
+                awaiting=(action!=512 && action!=32)?ui_issued:0;
+            }
+        }
+        if (changed) link_ui_redraw();
+        // Render on changes, not continuously: leave CPU time to Go on core 0.
+        svcSleepThread(10000000ULL);
     }
+    link_ui_close();
 }
+// Existing SQL/TLS calls no longer need to redraw or scan HID.
+void link_ui_tick(void) {}
 static PrintConsole top_console, bottom_console;
 static void link_wait(U64 ns) {
     do {
@@ -163,7 +207,7 @@ static void link_wait(U64 ns) {
             cancelled = true;
             wasi_exit(1);
         }
-        if (graphics_active) link_ui_tick(); else scan_input();
+        if (!graphics_active) scan_input();
         if (!workspace && (pending_keys & (KEY_B | KEY_START))) {
             cancelled = true;
             wasi_exit(1);
@@ -258,11 +302,11 @@ void i3_ctr6_status(wasmModuleInstance *i, U32 ptr, U32 len) {
 U32 i3_ctr5_input(wasmModuleInstance *i) {
     if (!aptMainLoop()) return 32;
     if (graphics_active) {
-        link_ui_tick();
-        U32 keys=pending_keys; pending_keys=0;
-        U32 action=link_ui_input(keys,pending_touch.px,pending_touch.py);
-        if (action) { link_ui_redraw(); last_ui_frame=osGetTime(); }
-        return action==2048 ? 0 : action;
+        LightLock_Lock(&ui_lock);
+        U32 action=ui_action; ui_action=0;
+        if (action) ui_consumed=ui_issued;
+        LightLock_Unlock(&ui_lock);
+        return action;
     }
     scan_input();
     u32 keys = pending_keys; pending_keys = 0;
@@ -279,26 +323,47 @@ U32 i3_ctr5_input(wasmModuleInstance *i) {
 void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 avatar,U32 an) {
     if (tn!=sizeof(LinkView) || bn || (an && an!=VIEW_AVATAR_SIZE)) trap(trapUnreachable);
     if (!graphics_active) {
-        workspace = true;
-        graphics_active = link_ui_open();
+        workspace=true;
+        LightLock_Init(&ui_lock);
+        ui_stop=ui_ready=ui_opened=ui_snapshot=false; ui_action=ui_issued=ui_consumed=ui_snapshot_ack=0; ui_composed[0]=0;
+        // Same core as the guest, with slightly higher priority. No extra New
+        // 3DS core or privileged scheduling is needed.
+        s32 priority=0x30;
+        svcGetThreadPriority(&priority,CUR_THREAD_HANDLE);
+        ui_thread=threadCreate(ui_worker,NULL,64*1024,priority>0x18?priority-1:priority,0,false);
+        if (ui_thread) {
+            for (;;) {
+                LightLock_Lock(&ui_lock); bool ready=ui_ready; graphics_active=ui_opened; LightLock_Unlock(&ui_lock);
+                if (ready) break;
+                svcSleepThread(1000000ULL);
+            }
+        }
         if (!graphics_active) {
             const char *err="Unable to initialize shared graphics UI (native RAM)";
             link_record_stderr(err,strlen(err));
             wasi_exit(1);
         }
     }
-    link_ui_draw((const LinkView *)link_buffer(i,top,tn),an?link_buffer(i,avatar,an):NULL);
-    last_ui_frame=osGetTime();
+    const LinkView *view=(const LinkView *)link_buffer(i,top,tn);
+    const uint8_t *photos=an?link_buffer(i,avatar,an):NULL;
+    LightLock_Lock(&ui_lock);
+    ui_view=*view;
+    if (photos) memcpy(ui_photos,photos,sizeof ui_photos); else memset(ui_photos,0,sizeof ui_photos);
+    ui_snapshot_ack=ui_consumed; ui_snapshot=true;
+    LightLock_Unlock(&ui_lock);
 }
 U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
     if (len<2 || len>513) return -1;
     char *buf=(char *)link_buffer(i,ptr,len);buf[len-1]=0;
     if (!graphics_active) return 0;
-    return (U32)link_ui_draft(buf,len);
+    LightLock_Lock(&ui_lock);
+    size_t n=strnlen(ui_composed,len-1); memcpy(buf,ui_composed,n); buf[n]=0;
+    LightLock_Unlock(&ui_lock);
+    return (U32)n;
 }
 int link_mode(void) {
     cancelled = false;
-    workspace = false; graphics_active = false; pending_keys = 0; last_ui_frame=last_ui_scan=0; exit_code = 1;
+    workspace = false; graphics_active = false; pending_keys = 0; ui_thread=NULL; exit_code = 1;
     instantiated = false;
     memset(&module, 0, sizeof module);
     diagnostic_bytes = first_error_len = 0;
@@ -330,6 +395,11 @@ int link_mode(void) {
             m4_linkFreeInstance(&module);
     } else
         printf("Console services unavailable.\n");
+    if (ui_thread) {
+        LightLock_Lock(&ui_lock); ui_stop=true; LightLock_Unlock(&ui_lock);
+        threadJoin(ui_thread,UINT64_MAX); threadFree(ui_thread); ui_thread=NULL;
+        graphics_active=false;
+    }
     link_shutdown_tls();
     link_shutdown_db();
     if (curl)
@@ -344,7 +414,6 @@ int link_mode(void) {
     link_diagnostic("Exit=%u peak=%u reserved=%u pages\n", exit_code, peak_pages, reserved_pages);
     bool log_saved = diagnostic != NULL;
     if (diagnostic) { fclose(diagnostic); diagnostic = NULL; }
-    if (graphics_active) { link_ui_close(); graphics_active=false; }
     if (workspace && exit_code == 0) { gfxExit(); return 0; }
     if (workspace) {
         gfxSetDoubleBuffering(GFX_TOP,false); gfxSetDoubleBuffering(GFX_BOTTOM,false);

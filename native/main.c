@@ -416,7 +416,6 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
     }
     if (photo) memcpy(live_avatars,photo,sizeof live_avatars);
     else memset(live_avatars,0,sizeof live_avatars);
-    link_ui_redraw();
 }
 void link_ui_redraw(void) {
     if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return;

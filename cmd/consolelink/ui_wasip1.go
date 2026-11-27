@@ -117,6 +117,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	wasOnline := false
 	for ctx.Err() == nil {
 		key := input()
+		ack := key != 0 && key != 512
 		if key&exit != 0 {
 			return nil
 		}
@@ -269,7 +270,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 			reconcileAt = now.Add(5 * time.Second)
 		}
-		if !composing && (key != 0 || now.After(nextDraw)) {
+		if !composing && (ack || key != 0 || now.After(nextDraw)) {
 			var err error
 			if !composing {
 				chats, err = s.Chats(ctx, page*inbox.ViewRows, filter)
@@ -351,7 +352,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			}
 			packet := view.Encode()
-			if !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
+			if ack || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
 				render(unsafe.SliceData(packet), uint32(len(packet)), nil, 0, unsafe.SliceData(photos), uint32(len(photos)))
 				lastPacket, lastPhotos = packet, photos
 			}
