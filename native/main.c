@@ -34,9 +34,13 @@ enum Filter { ALL, UNREAD, GROUPS };
 static enum Filter filter;
 int link_mode(void);
 #include "link/view.h"
+#include "link/texture.h"
 static bool ui_open;
 static LinkView live;
 static uint8_t live_avatars[VIEW_AVATAR_SIZE];
+static C3D_Tex avatar_tex[VIEW_ROWS];
+static bool avatar_ready[VIEW_ROWS];
+static const Tex3DS_SubTexture avatar_sub={.width=40,.height=40,.left=0,.top=1,.right=40.0f/64,.bottom=1-40.0f/64};
 static bool live_post;
 static char composed[LIMIT+1];
 static C3D_RenderTarget *live_top, *live_bottom;
@@ -88,8 +92,20 @@ static void trim_char(char *s) {
 static size_t wrap_line(char *line, const char *s) {
     size_t n = strlen(s);
     memcpy(line, s, n + 1);
-    while (n > 1 && width(line) * 1.1f > 270) {
-        trim_char(line); n=strlen(line);
+    if (n > 1 && width(line)*1.1f>270) {
+        // Find a fitting UTF-8 boundary with logarithmic text measurements.
+        size_t lo=0,hi=n;
+        while (lo<hi) {
+            size_t mid=(lo+hi+1)/2;
+            char saved=line[mid]; line[mid]=0;
+            bool fits=width(line)*1.1f<=270;
+            line[mid]=saved;
+            if (fits) lo=mid; else hi=mid-1;
+        }
+        n=lo;
+        while (n && ((unsigned char)line[n]&0xc0)==0x80) --n;
+        if (!n) { n=1; while (((unsigned char)line[n]&0xc0)==0x80) ++n; }
+        line[n]=0;
     }
     if (s[n] && s[n] != ' ') {
         char *space = strrchr(line, ' ');
@@ -108,14 +124,9 @@ static int chat_at_row(int row) {
 static void avatar(int id, int x, int y) {
     C2D_DrawCircleSolid(x,y,0,15,C2D_Color32(77,127,125,255));
     const uint8_t *photo=live_avatars+id*VIEW_AVATAR_STRIDE;
-    if (photo[0]) {
-        // Bounded downsampling avoids another GPU texture allocation.
-        for (int py=0;py<12;py++) for (int px=0;px<12;px++) {
-            int dx=2*px-11,dy=2*py-11;
-            if (dx*dx+dy*dy>121) continue;
-            const uint8_t *p=photo+1+3*((py*40/12)*40+px*40/12);
-            box(x-12+px*2,y-12+py*2,2,2,C2D_Color32(p[0],p[1],p[2],255));
-        }
+    if (photo[0] && avatar_ready[id]) {
+        C2D_Image image={&avatar_tex[id],&avatar_sub};
+        C2D_DrawImageAt(image,x-14,y-14,0,NULL,.7f,.7f);
     } else {
         char initial[5]={0};
         const char *name=chats[id].name;
@@ -350,10 +361,16 @@ bool link_ui_open(void) {
     accent=C2D_Color32(114,215,120,255); tint=C2D_Color32(53,99,86,255);
     ui_open=true; editing=false; live_post=false; composed[0]=0;
     memset(live_avatars,0,sizeof live_avatars);
+    for (int i=0;i<VIEW_ROWS;i++) {
+        avatar_ready[i]=C3D_TexInit(&avatar_tex[i],64,64,GPU_RGBA8);
+        if (avatar_ready[i]) C3D_TexSetFilter(&avatar_tex[i],GPU_LINEAR,GPU_LINEAR);
+    }
     return true;
 }
 void link_ui_close(void) {
     if (!ui_open) return;
+    C3D_FrameSync();
+    for (int i=0;i<VIEW_ROWS;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
     C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
@@ -414,8 +431,20 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
             chat->history[i].mine=live.history[i].mine!=0;
         }
     }
-    if (photo) memcpy(live_avatars,photo,sizeof live_avatars);
-    else memset(live_avatars,0,sizeof live_avatars);
+    // GPU may still be reading the previous frame. Synchronize only if an
+    // avatar actually changed, then update its small persistent texture.
+    bool synced=false;
+    for (int i=0;i<VIEW_ROWS;i++) {
+        uint8_t *old=live_avatars+i*VIEW_AVATAR_STRIDE;
+        const uint8_t *next=photo?photo+i*VIEW_AVATAR_STRIDE:NULL;
+        if (!next) { memset(old,0,VIEW_AVATAR_STRIDE); continue; }
+        if (!memcmp(old,next,VIEW_AVATAR_STRIDE)) continue;
+        if (next[0] && avatar_ready[i]) {
+            if (!synced) { C3D_FrameSync(); synced=true; }
+            upload_thumb(&avatar_tex[i],next+1,40,true);
+        }
+        memcpy(old,next,VIEW_AVATAR_STRIDE);
+    }
 }
 void link_ui_redraw(void) {
     if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return;
