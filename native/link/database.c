@@ -1,0 +1,143 @@
+#include "bridge.h"
+#include "sqlite3-binding.h"
+#include <sys/stat.h>
+#include <errno.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <string.h>
+
+// The 3DS application is the sole owner of this database and uses one Go SQL
+// connection.
+static sqlite3 *db;
+static bool checked_stale_lock;
+static sqlite3_stmt *statements[16];
+static sqlite3_stmt *statement(U32 id) {
+    if (!id || id >= sizeof(statements) / sizeof(*statements) ||
+        !statements[id])
+        trap(trapUnreachable);
+    return statements[id];
+}
+U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
+    if (db)
+        return SQLITE_BUSY;
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/whats3ds", 0777);
+    mkdir("sdmc:/3ds/whats3ds/session", 0700);
+    // One foreground 3DS app owns the session. The Azahar launcher also
+    // serializes instances of this profile. Only remove an empty stale lock;
+    // preserve the database and rollback journal for SQLite's own recovery.
+    if (!checked_stale_lock) {
+        if (rmdir("sdmc:/3ds/whats3ds/session/device.sqlite.lock") == 0) {
+            link_diagnostic("Recovered stale SQLite lock\n");
+        } else if (errno != ENOENT) {
+            link_diagnostic("SQLite lock recovery failed: errno=%d\n", errno);
+            return SQLITE_BUSY;
+        }
+        checked_stale_lock = true;
+    }
+    int rc = sqlite3_open_v2("/3ds/whats3ds/session/device.sqlite", &db,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                             "unix-dotfile");
+    if (rc == SQLITE_OK)
+        rc =
+            sqlite3_exec(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+                         NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_close(db);
+        db = NULL;
+    }
+    return rc;
+}
+U32 i3_ctr7_dbclose(wasmModuleInstance *i) {
+    int rc = sqlite3_close(db);
+    if (rc == SQLITE_OK)
+        db = NULL;
+    return rc;
+}
+void link_shutdown_db(void) {
+    for (size_t i = 1; i < sizeof(statements) / sizeof(*statements); ++i) {
+        sqlite3_finalize(statements[i]);
+        statements[i] = NULL;
+    }
+    sqlite3_close(db);
+    db = NULL;
+}
+U32 i3_ctr7_prepare(wasmModuleInstance *i, U32 ptr, U32 size, U32 used) {
+    const char *q = (char *)link_buffer(i, ptr, size), *end = q;
+    unsigned char *result = link_buffer(i, used, 4);
+    if (!db || size > INT32_MAX)
+        return -SQLITE_MISUSE;
+    for (U32 id = 1; id < sizeof(statements) / sizeof(*statements); ++id) {
+        if (statements[id])
+            continue;
+        int rc = sqlite3_prepare_v2(db, q, (int)size, &statements[id], &end);
+        if (rc != SQLITE_OK)
+            return -rc;
+        uint32_t consumed = end - q;
+        memcpy(result, &consumed, 4);
+        return statements[id] ? id : 0;
+    }
+    return -SQLITE_BUSY;
+}
+U32 i3_ctr8_finalize(wasmModuleInstance *i, U32 id) {
+    int rc = sqlite3_finalize(statement(id));
+    statements[id] = NULL;
+    return rc;
+}
+U32 i3_ctr4_bind(wasmModuleInstance *i, U32 id, U32 index, U32 kind, U64 num,
+                 U32 ptr, U32 len) {
+    sqlite3_stmt *s = statement(id);
+    static const char empty = 0;
+    const void *p = len ? (const void *)link_buffer(i, ptr, len) : (const void *)&empty;
+    switch (kind) {
+    case SQLITE_NULL:
+        return sqlite3_bind_null(s, index);
+    case SQLITE_INTEGER:
+        return sqlite3_bind_int64(s, index, num);
+    case SQLITE_TEXT:
+        return sqlite3_bind_text(s, index, p, len, SQLITE_TRANSIENT);
+    case SQLITE_BLOB:
+        return sqlite3_bind_blob(s, index, p, len, SQLITE_TRANSIENT);
+    default:
+        return SQLITE_MISMATCH;
+    }
+}
+U32 i3_ctr4_step(wasmModuleInstance *i, U32 id) {
+    link_ui_tick();
+    return sqlite3_step(statement(id));
+}
+U32 i3_ctr7_columns(wasmModuleInstance *i, U32 id) {
+    return sqlite3_column_count(statement(id));
+}
+U32 i3_ctr7_coltype(wasmModuleInstance *i, U32 id, U32 col) {
+    return sqlite3_column_type(statement(id), col);
+}
+U64 i3_ctr6_colint(wasmModuleInstance *i, U32 id, U32 col) {
+    return sqlite3_column_int64(statement(id), col);
+}
+U32 i3_ctr8_colbytes(wasmModuleInstance *i, U32 id, U32 col, U32 kind, U32 ptr,
+                     U32 cap) {
+    sqlite3_stmt *s = statement(id);
+    const void *src;
+    int n;
+    if (kind == 0) {
+        src = sqlite3_column_name(s, col);
+        if (!src)
+            return -1;
+        n = strlen(src);
+    } else {
+        src = kind == SQLITE_BLOB ? sqlite3_column_blob(s, col)
+                                  : sqlite3_column_text(s, col);
+        n = sqlite3_column_bytes(s, col);
+    }
+    if (cap) {
+        if ((U32)n != cap || !src)
+            return -1;
+        memcpy(link_buffer(i, ptr, cap), src, cap);
+    }
+    return n;
+}
+U32 i3_ctr7_changes(wasmModuleInstance *i) { return sqlite3_changes(db); }
+U64 i3_ctr6_lastid(wasmModuleInstance *i) {
+    return sqlite3_last_insert_rowid(db);
+}

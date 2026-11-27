@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+root=$(pwd)
+jobs=${JOBS:-4}
+rev=ff9178509f278e7e958fb0850adabd1bdac1fc2a
+tools=build/tools
+mkdir -p "$tools" build/sqlite3
+go mod download
+if [ ! -d "$tools/w2c2/.git" ]; then
+    git clone --quiet https://github.com/turbolent/w2c2 "$tools/w2c2"
+    git -C "$tools/w2c2" checkout --quiet "$rev"
+fi
+[ "$(git -C "$tools/w2c2" rev-parse HEAD)" = "$rev" ] || {
+    echo "Expected w2c2 revision $rev in $tools/w2c2." >&2
+    exit 1
+}
+cmake -S "$tools/w2c2/w2c2" -B build/w2c2-host
+cmake --build build/w2c2-host --target w2c2 -j "$jobs"
+
+# WASI Preview 1 defines EHOSTUNREACH but has no EHOSTDOWN errno.
+util=$(go list -m -f '{{.Dir}}' go.mau.fi/util)
+compat="$root/build/tools/$(basename "$util")-wasip1"
+if [ ! -f "$compat/.ready" ]; then
+    mkdir -p "$compat"
+    cp -R "$util/." "$compat/"
+    chmod -R u+w "$compat"
+    sed -i '/errno == syscall.EHOSTDOWN ||/d' "$compat/exhttp/networkerror.go"
+    touch "$compat/.ready"
+fi
+cp go.mod build/wasi.mod
+cp go.sum build/wasi.sum
+go mod edit -modfile=build/wasi.mod "-replace=go.mau.fi/util=$compat"
+GOFIPS140=v1.0.0 GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -modfile=build/wasi.mod \
+    -trimpath -ldflags='-s -w' -o build/link-next.wasm ./cmd/consolelink
+if ! cmp -s build/link-next.wasm build/link.wasm || [ ! -f build/link-c/.packed ] || [ scripts/pack-link.py -nt build/link-c/.packed ]; then
+    rm -rf build/link-c-next
+    mkdir -p build/link-c-next
+    # w2c2 derives C identifiers and data filenames from the input basename.
+    # Keep the stable module name "link" even in the staging directory.
+    mv build/link-next.wasm build/link-c-next/link.wasm
+    build/w2c2-host/w2c2 -t "$jobs" -f 150 -d gnu-ld build/link-c-next/link.wasm build/link-c-next/link.c
+    python3 scripts/pack-link.py build/link-c-next
+    mv build/link-c-next/link.wasm build/link.wasm
+    rm -rf build/link-c
+    mv build/link-c-next build/link-c
+    touch build/link-c/.packed
+else
+    rm build/link-next.wasm
+fi
+sqlite=$(go list -m -f '{{.Dir}}' github.com/mattn/go-sqlite3)
+for ext in c h; do
+    cmp -s "$sqlite/sqlite3-binding.$ext" "build/sqlite3/sqlite3-binding.$ext" || cp "$sqlite/sqlite3-binding.$ext" "build/sqlite3/sqlite3-binding.$ext"
+done
+image=${SDK_IMAGE:-devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5}
+if [ "${DOCKER_SUDO:-0}" = 1 ]; then
+    set -- sudo docker
+else
+    set -- docker
+fi
+"$@" run --rm -u "$(id -u):$(id -g)" -v "$root:/src" -w /src "$image" make -j"$jobs" -f native/link/Makefile package

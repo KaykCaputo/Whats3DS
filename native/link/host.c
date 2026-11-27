@@ -1,0 +1,371 @@
+#include "bridge.h"
+#include "view.h"
+#include <3ds.h>
+#include <curl/curl.h>
+#include <errno.h>
+#include <malloc.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <time.h>
+
+u32 __stacksize__ = 1 << 20;
+u32 __ctru_linear_heap_size = 4 << 20;
+static m4_linkInstance module;
+static jmp_buf finished;
+static bool instantiated;
+static U32 exit_code;
+static FILE *diagnostic;
+static size_t diagnostic_bytes;
+static char first_error[161];
+static size_t first_error_len;
+static bool first_error_complete;
+static U32 peak_pages, reserved_pages;
+static bool graphics_active;
+extern u32 __ctru_heap_size;
+
+// Keep the beginning of a fatal Go traceback, which otherwise scrolls off-screen.
+static void diagnostic_write(const void *data, size_t len) {
+    const size_t limit = 128 * 1024;
+    if (!diagnostic || diagnostic_bytes >= limit) return;
+    if (len > limit - diagnostic_bytes) len = limit - diagnostic_bytes;
+    diagnostic_bytes += fwrite(data, 1, len, diagnostic);
+    fflush(diagnostic);
+}
+void link_diagnostic(const char *format, ...) {
+    char line[192];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    if (n > 0) diagnostic_write(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+}
+static void link_record_stderr(const void *data, size_t len) {
+    diagnostic_write(data, len);
+    const char *p = data;
+    for (size_t n = 0; n < len && !first_error_complete; ++n) {
+        if (p[n] == '\n' || p[n] == '\r') {
+            if (first_error_len) first_error_complete = true;
+        } else if (first_error_len < sizeof first_error - 1) {
+            first_error[first_error_len++] = p[n];
+        } else first_error_complete = true;
+    }
+    first_error[first_error_len] = 0;
+}
+static _Noreturn void wasi_exit(U32 code) { exit_code = code; longjmp(finished, 1); }
+void trap(Trap reason) {
+    link_diagnostic("Native WASM trap: %s\n", trapDescription(reason));
+    const char *message = trapDescription(reason);
+    link_record_stderr(message, strlen(message));
+    if (!graphics_active) printf("Runtime error: %s\n", message);
+    wasi_exit(1);
+}
+wasmMemory *wasiMemory(wasmModuleInstance *i) {
+    return m4_linkExport6_memory((m4_linkInstance *)i);
+}
+unsigned char *link_buffer(wasmModuleInstance *i, U32 offset, U32 length) {
+    wasmMemory *mem = wasiMemory(i);
+    if (offset > mem->size || length > mem->size - offset)
+        trap(trapUnreachable);
+    return mem->data + offset;
+}
+wasmMemory *link_memory(U32 pages) {
+    // Reserve once: relocating the live Go heap would temporarily require two copies.
+    // Try up to 40 MiB on Old 3DS, 80 MiB on New 3DS, with fallbacks.
+    bool new_model = false;
+    APT_CheckNew3DS(&new_model);
+    const U32 candidates[] = {1280, 1024, 768, 640, 608, 576, 544, 512, 432};
+    link_diagnostic("Native heap=%u bytes; New3DS=%u\n", __ctru_heap_size, (unsigned)new_model);
+    for (size_t n = 0; n < sizeof candidates / sizeof *candidates; ++n) {
+        U32 budget = candidates[n];
+        if (pages > budget || (!new_model && budget > 640)) continue;
+        wasmMemory *m = calloc(1, sizeof *m);
+        if (!m) break;
+        m->data = calloc((size_t)budget, WASM_PAGE_SIZE);
+        if (!m->data) {
+            free(m);
+            link_diagnostic("WASM reservation failed: %u pages\n", budget);
+            continue;
+        }
+        // Leave native heap space for SQLite, TLS and the shared graphics UI.
+        void *headroom = malloc(4 << 20);
+        if (!headroom) { free(m->data); free(m); continue; }
+        free(headroom);
+        m->size = (U64)pages * WASM_PAGE_SIZE;
+        m->pages = pages;
+        m->maxPages = budget;
+        // Other fields remain zero (non-shared memory), as in w2c2's allocator.
+        reserved_pages = budget;
+        peak_pages = pages;
+        link_diagnostic("WASM initial=%u reserved=%u pages\n", pages, budget);
+        return m;
+    }
+    link_diagnostic("WASM allocation failed: initial=%u pages\n", pages);
+    trap(trapAllocationFailed);
+    return NULL;
+}
+U32 link_grow(wasmMemory *m, U32 delta) {
+    U32 old = m->pages;
+    if (delta > m->maxPages - old) {
+        link_diagnostic("WASM memory.grow denied: current=%u delta=%u max=%u pages\n", old, delta, m->maxPages);
+        return (U32)-1;
+    }
+    m->pages += delta;
+    m->size = (U64)m->pages * WASM_PAGE_SIZE;
+    if (m->pages > peak_pages) {
+        if (m->pages / 64 != peak_pages / 64) link_diagnostic("WASM peak=%u pages\n",m->pages);
+        peak_pages = m->pages;
+    }
+    return old;
+}
+void link_load(wasmMemory *m) {
+    FILE *f = fopen("romfs:/initial.bin", "rb");
+    if (!f)
+        trap(trapAllocationFailed);
+    if (fseek(f, 0, SEEK_END))
+        trap(trapAllocationFailed);
+    long n = ftell(f);
+    rewind(f);
+    if (n < 0 || (U64)n > m->size || fread(m->data, 1, n, f) != (size_t)n)
+        trap(trapAllocationFailed);
+    fclose(f);
+}
+#define WASI(name) i22_wasiX5FsnapshotX5Fpreview1##name
+// The Go v1.0.0 algorithm snapshot fits the console. WASI runs in ordinary,
+// non-FIPS mode and takes cryptographic randomness from the console SSL
+// service.
+#define LINK_SESSION
+static const char link_env[] = "GODEBUG=fips140=off";
+static bool cancelled, workspace;
+static u32 pending_keys;
+static touchPosition pending_touch;
+static u64 last_ui_frame, last_ui_scan;
+static void scan_input(void) {
+    hidScanInput();
+    u32 keys=hidKeysDown(); pending_keys |= keys;
+    if (keys & KEY_TOUCH) hidTouchRead(&pending_touch);
+}
+// Capture input and present cached frames while WASM waits or accesses SQL.
+// Consume input only when the guest can associate it with the current view.
+void link_ui_tick(void) {
+    if (!graphics_active) return;
+    u64 now=osGetTime();
+    if (now-last_ui_scan>=8) { scan_input(); last_ui_scan=now; }
+    if (now-last_ui_frame>=100) {
+        link_ui_redraw(); last_ui_frame=now;
+    }
+}
+static PrintConsole top_console, bottom_console;
+static void link_wait(U64 ns) {
+    do {
+        if (!aptMainLoop()) {
+            cancelled = true;
+            wasi_exit(1);
+        }
+        if (graphics_active) link_ui_tick(); else scan_input();
+        if (!workspace && (pending_keys & (KEY_B | KEY_START))) {
+            cancelled = true;
+            wasi_exit(1);
+        }
+        U64 step = ns > 10000000ULL ? 10000000ULL : ns;
+        if (step)
+            svcSleepThread(step);
+        ns -= step;
+    } while (ns);
+}
+#include "../wasi_clock_io.inc"
+
+// Database access is provided by the SQLite imports. No guest directories are
+// preopened.
+U32 WASI(10_fdX5Freaddir)(wasmModuleInstance *i, U32 a, U32 b, U32 c, U64 d,
+                          U32 e) {
+    return WASI_ERRNO_BADF;
+}
+U32 WASI(15_fdX5FfilestatX5Fget)(wasmModuleInstance *i, U32 a, U32 b) {
+    return WASI_ERRNO_BADF;
+}
+U32 WASI(17_pathX5FfilestatX5Fget)(wasmModuleInstance *i, U32 a, U32 b, U32 c,
+                                   U32 d, U32 e) {
+    return WASI_ERRNO_BADF;
+}
+U32 WASI(13_pathX5Freadlink)(wasmModuleInstance *i, U32 a, U32 b, U32 c, U32 d,
+                             U32 e, U32 f) {
+    return WASI_ERRNO_BADF;
+}
+U32 WASI(9_pathX5Fopen)(wasmModuleInstance *i, U32 a, U32 b, U32 c, U32 d,
+                        U32 e, U64 f, U64 g, U32 h, U32 j) {
+    return WASI_ERRNO_BADF;
+}
+
+static void present(void) {
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    gspWaitForVBlank();
+}
+
+static void pairing_screen(const char *status, bool qr_visible) {
+    consoleSelect(&top_console);
+    // Standard console colours work without allocating a Citro2D context.
+    printf("\x1b[0m\x1b[30;47m\x1b[2J\x1b[H"
+           "\x1b[97;42m\x1b[2;1H  WHATS3DS                                      "
+           "\x1b[30;47m\x1b[6;3HTo use WhatsApp on your Nintendo 3DS:"
+           "\x1b[9;3H1. Open WhatsApp on your phone."
+           "\x1b[12;3H2. Tap Menu or Settings, then"
+           "\x1b[13;6HLinked devices."
+           "\x1b[16;3H3. Choose Link a device and scan"
+           "\x1b[17;6Hthe QR code on the lower screen."
+           "\x1b[20;3H\x1b[32;47m%s"
+           "\x1b[23;3H\x1b[30;47m%s"
+           "\x1b[27;3HB or START: cancel\x1b[0m",
+           qr_visible ? "Scan the QR code to continue." : "Secure device connection",
+           status);
+    fflush(stdout);
+}
+
+void i3_ctr7_display(wasmModuleInstance *i, U32 ptr, U32 side) {
+    // The bottom screen is RGB565, just like the text console used later.
+    u16 *fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    for (size_t n = 0; n < 320 * 240; ++n) fb[n] = 0xffff;
+    if (side) {
+        if (side > 120) trap(trapUnreachable);
+        const u8 *bits = link_buffer(i, ptr, side * side);
+        int scale = 232 / side;
+        int left = (320 - scale * (int)side) / 2;
+        int top = (240 - scale * (int)side) / 2;
+        for (U32 y = 0; y < side; ++y)
+            for (U32 x = 0; x < side; ++x)
+                if (bits[y * side + x])
+                    for (int dx = 0; dx < scale; ++dx)
+                        for (int dy = 0; dy < scale; ++dy)
+                            fb[(left + (int)x * scale + dx) * 240 +
+                               239 - top - (int)y * scale - dy] = 0;
+        pairing_screen("Waiting for confirmation on your phone...", true);
+    }
+    present();
+}
+
+void i3_ctr6_status(wasmModuleInstance *i, U32 ptr, U32 len) {
+    char status[97];
+    if (len >= sizeof status) len = sizeof status - 1;
+    memcpy(status, link_buffer(i, ptr, len), len);
+    status[len] = 0;
+    pairing_screen(status, false);
+    link_diagnostic("Stage: %s\n", status);
+    present();
+}
+
+U32 i3_ctr5_input(wasmModuleInstance *i) {
+    if (!aptMainLoop()) return 32;
+    if (graphics_active) {
+        link_ui_tick();
+        U32 keys=pending_keys; pending_keys=0;
+        U32 action=link_ui_input(keys,pending_touch.px,pending_touch.py);
+        if (action) { link_ui_redraw(); last_ui_frame=osGetTime(); }
+        return action==2048 ? 0 : action;
+    }
+    scan_input();
+    u32 keys = pending_keys; pending_keys = 0;
+    if (keys & KEY_TOUCH) {
+        int x=pending_touch.px,y=pending_touch.py;
+        if (y>=195) return 16;
+        if (y>=65 && y<194) return 0x10000 | ((y-65)/43);
+        if (y>=36 && y<59 && x>=7 && x<235) return 0x20000 | ((x-7)/76);
+    }
+    return ((keys&KEY_UP)?1:0)|((keys&KEY_DOWN)?2:0)|((keys&KEY_LEFT)?4:0)|
+           ((keys&KEY_RIGHT)?8:0)|((keys&KEY_A)?16:0)|((keys&KEY_START)?32:0)|
+           ((keys&KEY_L)?64:0)|((keys&KEY_R)?128:0)|((keys&KEY_X)?256:0);
+}
+void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 avatar,U32 an) {
+    if (tn!=sizeof(LinkView) || bn || (an && an!=VIEW_AVATAR_SIZE)) trap(trapUnreachable);
+    if (!graphics_active) {
+        workspace = true;
+        graphics_active = link_ui_open();
+        if (!graphics_active) {
+            const char *err="Unable to initialize shared graphics UI (native RAM)";
+            link_record_stderr(err,strlen(err));
+            wasi_exit(1);
+        }
+    }
+    link_ui_draw((const LinkView *)link_buffer(i,top,tn),an?link_buffer(i,avatar,an):NULL);
+    last_ui_frame=osGetTime();
+}
+U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
+    if (len<2 || len>513) return -1;
+    char *buf=(char *)link_buffer(i,ptr,len);buf[len-1]=0;
+    if (!graphics_active) return 0;
+    return (U32)link_ui_draft(buf,len);
+}
+int link_mode(void) {
+    cancelled = false;
+    workspace = false; graphics_active = false; pending_keys = 0; last_ui_frame=last_ui_scan=0; exit_code = 1;
+    instantiated = false;
+    memset(&module, 0, sizeof module);
+    diagnostic_bytes = first_error_len = 0;
+    first_error_complete = false; first_error[0] = 0;
+    peak_pages = reserved_pages = 0;
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/whats3ds", 0777);
+    diagnostic = fopen("sdmc:/3ds/whats3ds/runtime.log", "wb");
+    link_diagnostic("Whats3DS runtime diagnostic\n");
+    gfxInitDefault();
+    gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
+    gfxSetDoubleBuffering(GFX_BOTTOM, false);
+    consoleInit(GFX_TOP, &top_console);
+    pairing_screen("Connecting to WhatsApp...", false);
+    i3_ctr7_display(NULL, 0, 0);
+    void *soc = memalign(4096, 1 << 20);
+    bool sockets = soc && R_SUCCEEDED(socInit(soc, 1 << 20));
+    bool entropy = R_SUCCEEDED(sslcInit(0));
+    bool rom = R_SUCCEEDED(romfsInit());
+    bool curl = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+    if (sockets && entropy && rom && curl) {
+        if (!setjmp(finished)) {
+            m4_linkInstantiate(&module, NULL);
+            instantiated = true;
+            m4_linkExport6_X5Fstart(&module);
+            exit_code = 0;
+        }
+        if (instantiated)
+            m4_linkFreeInstance(&module);
+    } else
+        printf("Console services unavailable.\n");
+    link_shutdown_tls();
+    link_shutdown_db();
+    if (curl)
+        curl_global_cleanup();
+    if (rom)
+        romfsExit();
+    if (entropy)
+        sslcExit();
+    if (sockets)
+        socExit();
+    free(soc);
+    link_diagnostic("Exit=%u peak=%u reserved=%u pages\n", exit_code, peak_pages, reserved_pages);
+    bool log_saved = diagnostic != NULL;
+    if (diagnostic) { fclose(diagnostic); diagnostic = NULL; }
+    if (graphics_active) { link_ui_close(); graphics_active=false; }
+    if (workspace && exit_code == 0) { gfxExit(); return 0; }
+    if (workspace) {
+        gfxSetDoubleBuffering(GFX_TOP,false); gfxSetDoubleBuffering(GFX_BOTTOM,false);
+        consoleInit(GFX_BOTTOM,&bottom_console); consoleInit(GFX_TOP,&top_console);
+    }
+    consoleSelect(&top_console);
+    if (workspace) consoleClear();
+    else i3_ctr7_display(NULL, 0, 0);
+    if (cancelled) printf("\nLink cancelled.\n");
+    if (first_error_len) printf("\x1b[0m\x1b[2J\x1b[HWhats3DS | Runtime error\n\n%s\n", first_error);
+    if (log_saved) printf("\nDetails: /3ds/whats3ds/runtime.log\n");
+    printf("\nPress START to exit.\n");
+    fflush(stdout);
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START)
+            break;
+        gspWaitForVBlank();
+    }
+    gfxExit();
+    return 0;
+}

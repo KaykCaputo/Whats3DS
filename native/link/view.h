@@ -1,0 +1,20 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+enum { VIEW_ROWS = 3, VIEW_MESSAGES = 6, VIEW_AVATAR_STRIDE = 4801, VIEW_AVATAR_SIZE = VIEW_ROWS * VIEW_AVATAR_STRIDE };
+typedef struct { char name[121], preview[121], stamp[6]; uint8_t unread, group; } LinkViewChat;
+typedef struct { char body[121], stamp[6]; uint8_t mine; } LinkViewMessage;
+typedef struct {
+    uint8_t count, selected, filter, online, messages;
+    LinkViewChat chats[VIEW_ROWS];
+    LinkViewMessage history[VIEW_MESSAGES];
+    char status[121], draft[121];
+} LinkView;
+_Static_assert(sizeof(LinkView) == 1765, "Go/native snapshot ABI mismatch");
+bool link_ui_open(void);
+void link_ui_close(void);
+void link_ui_draw(const LinkView *view, const uint8_t *avatars);
+void link_ui_redraw(void);
+uint32_t link_ui_input(uint32_t keys,int x,int y);
+size_t link_ui_draft(char *out,size_t size);
