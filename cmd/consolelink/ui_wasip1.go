@@ -124,7 +124,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	defer func() { cancel(); <-done; <-sendDone }()
 	var chats []inbox.Chat
 	var selected, status, draft, draftChat, sentDraft, sentChat string
-	var idx, offset, older, filter int
+	var offset, older, filter int
+	var activeChat inbox.Chat
 	forceDraw := false
 	var nextDraw, syncAt, backgroundAt, reconcileAt time.Time
 	var avatarPending, mediaPending bool
@@ -194,16 +195,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if key&0x20000 != 0 {
 			filter = int(key & 0xff)
-			offset, idx, older = 0, 0, 0
-			selected = ""
+			offset = 0
 			key = 0
 			nextDraw = time.Time{}
 		}
 		if key&0x10000 != 0 {
 			row := int(key & 0xff)
 			if row < len(chats) {
-				idx = row
-				selected = chats[idx].JID
+				activeChat = chats[row]
+				selected = activeChat.JID
 				older = 0
 			}
 			key = 0
@@ -301,26 +301,22 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 			if len(chats) == 0 && offset > 0 {
 				offset--
-				selected = ""
 				continue
 			}
-			if len(chats) > 0 {
-				found := false
-				for i, ch := range chats {
-					if ch.JID == selected {
-						idx = i
-						found = true
-						break
-					}
-				}
-				if !found {
-					idx = min(idx, len(chats)-1)
-					selected = chats[idx].JID
-					older = 0
-				}
-			} else {
-				selected = ""
+			if selected == "" && len(chats) > 0 {
+				activeChat = chats[0]
+				selected = activeChat.JID
+				older = 0
 			}
+			visible := -1
+			for i, ch := range chats {
+				if ch.JID == selected {
+					visible = i
+					activeChat = ch
+					break
+				}
+			}
+
 			view := inbox.View{Selected: -1, Filter: filter, Online: online, Status: status}
 			photos := make([]byte, inbox.ViewPhotoSize)
 			if view.Status == "" {
@@ -348,10 +344,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			}
 			if selected != "" {
-				view.Selected = idx
-				ch := chats[idx]
+				view.Selected = visible
+				ch := activeChat
+				view.ActiveName = ch.Name
+				view.ActiveGroup = strings.HasSuffix(selected, "@g.us")
+				if photo, _, err := s.Avatar(ctx, selected); err == nil {
+					inbox.PutViewAvatar(photos, inbox.ViewRows+inbox.ViewMessages, photo)
+				}
 				// Keep the unread-filtered row visible while browsing it.
-				if ch.Unread > 0 && filter != 1 {
+				if visible >= 0 && ch.Unread > 0 && filter != 1 {
 					if err = s.Read(ctx, selected); err != nil {
 						return err
 					}

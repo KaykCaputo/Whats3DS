@@ -12,8 +12,8 @@ const ViewMessages = 6
 const ViewText = 120
 const AvatarStride = 1 + AvatarSide*AvatarSide*3
 const ViewAvatarSize = ViewRows * AvatarStride
-const ViewPhotoSize = (ViewRows + ViewMessages) * AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+6+1) + 2*121
+const ViewPhotoSize = (ViewRows + ViewMessages + 1) * AvatarStride
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+6+1) + 3*121 + 1
 
 type ViewChat struct {
 	Name, Preview, Stamp string
@@ -30,6 +30,8 @@ type View struct {
 	Selected, Filter int
 	Online           bool
 	Status, Draft    string
+	ActiveName       string
+	ActiveGroup      bool
 }
 
 func (v View) Encode() []byte {
@@ -84,6 +86,10 @@ func (v View) Encode() []byte {
 	}
 	put(v.Status, 121)
 	put(v.Draft, 121)
+	put(v.ActiveName, 121)
+	if v.ActiveGroup {
+		b[at] = 1
+	}
 	return b
 }
 

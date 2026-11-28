@@ -1,0 +1,1 @@
+Rasterized emoji glyphs from Noto Color Emoji (https://github.com/googlefonts/noto-emoji). Copyright Google Inc. and contributors. Raster artwork redistributed under Apache License 2.0; no font file is included.

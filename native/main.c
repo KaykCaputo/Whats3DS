@@ -29,17 +29,18 @@ typedef struct {
     int unread;
 } Chat;
 
-static Chat chats[CHAT_COUNT];
+static Chat chats[CHAT_COUNT+1];
 enum Filter { ALL, UNREAD, GROUPS };
 static enum Filter filter;
 int link_mode(void);
 #include "link/view.h"
 #include "link/texture.h"
+#include "link/emoji.h"
 static bool ui_open;
 static LinkView live;
-static uint8_t live_avatars[VIEW_AVATAR_SIZE];
-static C3D_Tex avatar_tex[VIEW_ROWS];
-static bool avatar_ready[VIEW_ROWS];
+static uint8_t live_avatars[(VIEW_ROWS+1)*VIEW_AVATAR_STRIDE];
+static C3D_Tex avatar_tex[VIEW_ROWS+1];
+static bool avatar_ready[VIEW_ROWS+1];
 static C3D_Tex media_tex[VIEW_MESSAGES];
 static bool media_ready[VIEW_MESSAGES];
 static uint8_t live_media[VIEW_MESSAGES*VIEW_AVATAR_STRIDE];
@@ -68,19 +69,46 @@ static void rounded(int x, int y, int w, int h, int r, u32 color) {
     C2D_DrawCircleSolid(x + w - r, y + h - r, 0, r, color);
 }
 
-static void label(int x, int y, const char *s, u32 color, float size) {
+// Mixed text runs share measurement and rendering. Ordinary text is parsed
+// once per run; the GPU atlas covers frequent emoji without a large font.
+static float text_run(const char *s,C2D_TextBuf buf,float x,float y,float size,u32 color,bool draw) {
     C2D_Text text;
-    C2D_TextParse(&text, textbuf, s);
-    C2D_DrawText(&text, C2D_WithColor, x, y, 0, size, size, color);
-}
-
-static float width(const char *s) {
-    C2D_Text text;
-    float w, h;
-    C2D_TextBufClear(measurebuf);
-    C2D_TextParse(&text, measurebuf, s);
-    C2D_TextGetDimensions(&text, .5f, .5f, &w, &h);
+    C2D_TextParse(&text,buf,s);
+    float w,h; C2D_TextGetDimensions(&text,size,size,&w,&h);
+    if(draw) C2D_DrawText(&text,C2D_WithColor,x,y,0,size,size,color);
     return w;
+}
+static float mixed_text(const char *s,C2D_TextBuf buf,float x,float y,float size,u32 color,bool draw) {
+    if(emoji_ready) {
+        char run[160];size_t used=0;
+        float start=x;
+        while(*s) {
+            size_t n;unsigned scalar=utf8_scalar(s,&n);
+            int id=emoji_index(scalar);
+            if(id>=0) {
+                if(used){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);used=0;}
+                if(draw)emoji_draw(id,x,y+1,size*1.75f);
+                x+=28*size;
+                s+=n;
+                while(*s){size_t next;unsigned c=utf8_scalar(s,&next);if(c==0xfe0f || (c>=0x1f3fb&&c<=0x1f3ff))s+=next;else break;}
+                continue;
+            }
+            // Unsupported joiners/variation selectors should not add tofu.
+            if(scalar==0x200d || scalar==0xfe0f){s+=n;continue;}
+            if(used+n>=sizeof run){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);used=0;}
+            memcpy(run+used,s,n);used+=n;s+=n;
+        }
+        if(used){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);}
+        return x-start;
+    }
+    return text_run(s,buf,x,y,size,color,draw);
+}
+static void label(int x, int y, const char *s, u32 color, float size) {
+    mixed_text(s,textbuf,x,y,size,color,true);
+}
+static float width(const char *s) {
+    C2D_TextBufClear(measurebuf);
+    return mixed_text(s,measurebuf,0,0,.5f,0,false);
 }
 
 // Trim a complete UTF-8 code point when fitting live contact/message text.
@@ -140,7 +168,7 @@ static void avatar(int id, int x, int y) {
 }
 
 static void top_screen(void) {
-    if (!live.count) {
+    if (!live.active_name[0]) {
         box(0,0,400,34,surface);
         label(12,4,"Whats3DS",accent,.8f);
         label(12,100,"Waiting for conversations...",muted,.6f);
@@ -154,7 +182,7 @@ static void top_screen(void) {
     while (title[0] && width(title)*1.3f>345) trim_char(title);
     label(41, 0, title, white, .65f);
     label(41, 17,
-          ((live.chats[active].group & 1) ? "Group conversation" : "Private conversation"),
+          ((live.active_group) ? "Group conversation" : "Private conversation"),
           muted, .44f);
     box(0, 222, 400, 18, surface);
     C2D_DrawCircleSolid(12, 231, 0, 3, muted);
@@ -248,7 +276,8 @@ static void lower_screen(void) {
             }
             Chat *c = &chats[id];
             int y = ROW_Y + r * ROW_H;
-            if (id == active) {
+            if (
+                id == live.selected) {
                 box(0, y, 320, ROW_H, C2D_Color32(46, 62, 69, 255));
                 box(0, y, 3, ROW_H, accent);
             }
@@ -374,10 +403,11 @@ bool link_ui_open(void) {
     accent=C2D_Color32(114,215,120,255); tint=C2D_Color32(53,99,86,255);
     ui_open=true; editing=false; live_post=false; composed[0]=0;
     memset(live_avatars,0,sizeof live_avatars);
-    for (int i=0;i<VIEW_ROWS;i++) {
+    for (int i=0;i<VIEW_ROWS+1;i++) {
         avatar_ready[i]=C3D_TexInit(&avatar_tex[i],64,64,GPU_RGBA8);
         if (avatar_ready[i]) C3D_TexSetFilter(&avatar_tex[i],GPU_LINEAR,GPU_LINEAR);
     }
+    emoji_open();
     memset(live_media,0,sizeof live_media);
     for (int i=0;i<VIEW_MESSAGES;i++) {
         media_ready[i]=C3D_TexInit(&media_tex[i],64,64,GPU_RGBA8);
@@ -388,7 +418,8 @@ bool link_ui_open(void) {
 void link_ui_close(void) {
     if (!ui_open) return;
     C3D_FrameSync();
-    for (int i=0;i<VIEW_ROWS;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
+    emoji_close();
+    for (int i=0;i<VIEW_ROWS+1;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
     for (int i=0;i<VIEW_MESSAGES;i++) if(media_ready[i]) C3D_TexDelete(&media_tex[i]);
     C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
@@ -407,7 +438,7 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         }
         return keys ? 2048 : 0;
     }
-    if (live.count && ((keys & KEY_A) || ((keys & KEY_TOUCH) && y>=195))) {
+    if (live.active_name[0] && ((keys & KEY_A) || ((keys & KEY_TOUCH) && y>=195))) {
         if ((keys & KEY_TOUCH) && x>=273 && chats[active].draft[strspn(chats[active].draft," ")]) {
             memcpy(composed,chats[active].draft,sizeof composed); return 16;
         }
@@ -430,17 +461,19 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
     if (editing) memcpy(local_draft,chats[active].draft,sizeof local_draft);
     memcpy(&live,view,sizeof live);
     if (live.count>VIEW_ROWS || live.messages>VIEW_MESSAGES || live.filter>2 ||
-        (live.count && live.selected>=live.count)) return;
+        (live.selected!=255 && live.selected>=live.count)) return;
     // Never let malformed guest strings escape their fixed field.
     live.status[120]=live.draft[120]=0;
     while (live.status[0] && width(live.status)*.92f>310) trim_char(live.status);
-    active=live.count ? live.selected : 0; filter=(enum Filter)live.filter;
+    live.active_name[120]=0;
+    active=CHAT_COUNT; filter=(enum Filter)live.filter;
     memset(chats,0,sizeof chats);
     for (int i=0;i<CHAT_COUNT;i++) {
         live.chats[i].name[120]=live.chats[i].preview[120]=live.chats[i].stamp[5]=0;
         chats[i].name=live.chats[i].name; chats[i].unread=live.chats[i].unread;
     }
-    if (live.count) {
+    chats[active].name=live.active_name;
+    if (live.active_name[0]) {
         Chat *chat=&chats[active];
         memcpy(chat->draft,editing ? local_draft : live.draft,sizeof chat->draft);
         chat->count=live.messages;
@@ -454,9 +487,9 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
     // GPU may still be reading the previous frame. Synchronize only if an
     // avatar actually changed, then update its small persistent texture.
     bool synced=false;
-    for (int i=0;i<VIEW_ROWS;i++) {
+    for (int i=0;i<VIEW_ROWS+1;i++) {
         uint8_t *old=live_avatars+i*VIEW_AVATAR_STRIDE;
-        const uint8_t *next=photo?photo+i*VIEW_AVATAR_STRIDE:NULL;
+        const uint8_t *next=photo?photo+(i==VIEW_ROWS?VIEW_ROWS+VIEW_MESSAGES:i)*VIEW_AVATAR_STRIDE:NULL;
         if (!next) { memset(old,0,VIEW_AVATAR_STRIDE); continue; }
         if (!memcmp(old,next,VIEW_AVATAR_STRIDE)) continue;
         if (next[0] && avatar_ready[i]) {
