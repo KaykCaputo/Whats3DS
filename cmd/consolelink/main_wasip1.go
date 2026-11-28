@@ -201,7 +201,7 @@ func run() error {
 		}
 	}}
 	defer transport.CloseIdleConnections()
-	httpClient := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	httpClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.URL.Scheme != "https" || !allowedHost(req.URL.Hostname()) {
 			return errors.New("unsafe redirect")
 		}

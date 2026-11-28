@@ -40,6 +40,9 @@ static LinkView live;
 static uint8_t live_avatars[VIEW_AVATAR_SIZE];
 static C3D_Tex avatar_tex[VIEW_ROWS];
 static bool avatar_ready[VIEW_ROWS];
+static C3D_Tex media_tex[VIEW_MESSAGES];
+static bool media_ready[VIEW_MESSAGES];
+static uint8_t live_media[VIEW_MESSAGES*VIEW_AVATAR_STRIDE];
 static const Tex3DS_SubTexture avatar_sub={.width=40,.height=40,.left=0,.top=1,.right=40.0f/64,.bottom=1-40.0f/64};
 static bool live_post;
 static char composed[LIMIT+1];
@@ -180,14 +183,21 @@ static void top_screen(void) {
         if (bubble < 216)
             bubble = 216;
         int h = count * 17 + 17;
+        bool has_media=i<VIEW_MESSAGES && media_ready[i] && live_media[i*VIEW_AVATAR_STRIDE];
+        if(has_media) h+=64;
         if (bottom - h < 50)
             break;
         int x = m->mine ? 390 - bubble : 10;
         u32 fill = m->mine ? tint : surface;
         rounded(x, bottom - h, bubble, h, 6, fill);
         label(x + bubble - 37, bottom - 13, m->stamp, muted, .39f);
+        int text_y=bottom-h+2;
+        if(has_media){
+            C2D_Image image={&media_tex[i],&avatar_sub};
+            C2D_DrawImageAt(image,x+10,text_y,0,NULL,1.5f,1.5f);text_y+=64;
+        }
         for (int j = 0; j < count; ++j)
-            label(x + 10, bottom - h + 2 + 17 * j, lines[j], ink, .55f);
+            label(x + 10, text_y + 17 * j, lines[j], ink, .55f);
         bottom -= h + 5;
     }
 }
@@ -368,12 +378,18 @@ bool link_ui_open(void) {
         avatar_ready[i]=C3D_TexInit(&avatar_tex[i],64,64,GPU_RGBA8);
         if (avatar_ready[i]) C3D_TexSetFilter(&avatar_tex[i],GPU_LINEAR,GPU_LINEAR);
     }
+    memset(live_media,0,sizeof live_media);
+    for (int i=0;i<VIEW_MESSAGES;i++) {
+        media_ready[i]=C3D_TexInit(&media_tex[i],64,64,GPU_RGBA8);
+        if(media_ready[i]) C3D_TexSetFilter(&media_tex[i],GPU_LINEAR,GPU_LINEAR);
+    }
     return true;
 }
 void link_ui_close(void) {
     if (!ui_open) return;
     C3D_FrameSync();
     for (int i=0;i<VIEW_ROWS;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
+    for (int i=0;i<VIEW_MESSAGES;i++) if(media_ready[i]) C3D_TexDelete(&media_tex[i]);
     C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
@@ -447,6 +463,14 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
             if (!synced) { C3D_FrameSync(); synced=true; }
             upload_thumb(&avatar_tex[i],next+1,40,true);
         }
+        memcpy(old,next,VIEW_AVATAR_STRIDE);
+    }
+    for (int i=0;i<VIEW_MESSAGES;i++) {
+        uint8_t *old=live_media+i*VIEW_AVATAR_STRIDE;
+        const uint8_t *next=photo?photo+(VIEW_ROWS+i)*VIEW_AVATAR_STRIDE:NULL;
+        if(!next){memset(old,0,VIEW_AVATAR_STRIDE);continue;}
+        if(!memcmp(old,next,VIEW_AVATAR_STRIDE))continue;
+        if(next[0]&&media_ready[i]){if(!synced){C3D_FrameSync();synced=true;}upload_thumb(&media_tex[i],next+1,40,false);}
         memcpy(old,next,VIEW_AVATAR_STRIDE);
     }
 }

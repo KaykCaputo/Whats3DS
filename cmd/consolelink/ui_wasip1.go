@@ -43,6 +43,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	jobs := make(chan string, 1)
+	mediaJobs := make(chan inbox.MediaKey, 1)
+	mediaDone := make(chan struct{}, 1)
 	syncNow := make(chan struct{}, 1)
 	done := make(chan struct{})
 	sendDone := make(chan struct{})
@@ -66,6 +68,21 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					case reports <- err:
 					default:
 					}
+				}
+			case key := <-mediaJobs:
+				work, stop := context.WithTimeout(ctx, 25*time.Second)
+				err := whatsapp.RefreshMedia(work, c, s, key)
+				stop()
+				if err != nil {
+					select {
+					case reports <- fmt.Errorf("media preview: %w", err):
+					default:
+					}
+				}
+				select {
+				case mediaDone <- struct{}{}:
+				case <-ctx.Done():
+					return
 				}
 			case jid := <-jobs:
 				work, stop := context.WithTimeout(ctx, 25*time.Second)
@@ -110,7 +127,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var idx, offset, older, filter int
 	forceDraw := false
 	var nextDraw, syncAt, backgroundAt, reconcileAt time.Time
-	var avatarPending bool
+	var avatarPending, mediaPending bool
 	avatarRetry := make(map[string]time.Time)
 	var lastPacket, lastPhotos []byte
 	pending := false
@@ -135,6 +152,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		wasOnline = online
 		select {
+		case <-mediaDone:
+			mediaPending = false
+			nextDraw = time.Time{}
 		case jid := <-avatarDone:
 			avatarPending = false
 			if len(avatarRetry) >= 128 {
@@ -302,7 +322,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				selected = ""
 			}
 			view := inbox.View{Selected: -1, Filter: filter, Online: online, Status: status}
-			photos := make([]byte, inbox.ViewAvatarSize)
+			photos := make([]byte, inbox.ViewPhotoSize)
 			if view.Status == "" {
 				if online {
 					view.Status = "Connected"
@@ -318,7 +338,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				view.Chats = append(view.Chats, inbox.ViewChat{Name: ch.Name, Preview: ch.Preview, Stamp: stamp, Unread: ch.Unread, Group: strings.HasSuffix(ch.JID, "@g.us"), Pinned: ch.Pinned})
 				if photo, checked, err := s.Avatar(ctx, ch.JID); err == nil {
 					inbox.PutViewAvatar(photos, row, photo)
-					if online && !composing && !pending && !avatarPending && now.After(backgroundAt) && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
+					if online && !composing && !pending && !avatarPending && !mediaPending && now.After(backgroundAt) && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
 						select {
 						case jobs <- ch.JID:
 							avatarPending = true
@@ -347,6 +367,20 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				for i := len(msgs) - 1; i >= 0; i-- {
 					m := msgs[i]
 					view.Messages = append(view.Messages, inbox.ViewMessage{Body: m.Body, Stamp: time.Unix(m.Stamp, 0).Format("15:04"), Mine: m.Outgoing})
+					if strings.HasPrefix(m.Body, "[Image]") || strings.HasPrefix(m.Body, "[Sticker]") {
+						mediaKey := inbox.MediaKey{JID: selected, ID: m.ID}
+						if preview, available, checked, err := s.MediaPreview(ctx, mediaKey); err == nil && available {
+							inbox.PutViewAvatar(photos, inbox.ViewRows+len(view.Messages)-1, preview)
+							if len(preview) == 0 && online && !avatarPending && !mediaPending && !pending && now.After(backgroundAt) && now.Unix()-checked >= 3600 {
+								select {
+								case mediaJobs <- mediaKey:
+									mediaPending = true
+								default:
+								}
+							}
+						}
+					}
+
 				}
 				if draftChat == selected {
 					view.Draft = draft

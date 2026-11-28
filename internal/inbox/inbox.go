@@ -36,7 +36,10 @@ type Execer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func (s Store) Init(ctx context.Context) error { _, err := s.DB.ExecContext(ctx, Schema); return err }
+func (s Store) Init(ctx context.Context) error {
+	_, err := s.DB.ExecContext(ctx, Schema+MediaSchema)
+	return err
+}
 func (s Store) Name(ctx context.Context, q Execer, jid, name string, rank int) error {
 	if jid == "" {
 		return nil

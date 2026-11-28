@@ -146,7 +146,7 @@ static Thread ui_thread;
 static LightLock ui_lock;
 static bool ui_stop, ui_ready, ui_opened, ui_snapshot;
 static LinkView ui_view;
-static uint8_t ui_photos[VIEW_AVATAR_SIZE];
+static uint8_t ui_photos[VIEW_PHOTO_SIZE];
 static uint32_t ui_action, ui_issued, ui_consumed, ui_snapshot_ack;
 static char ui_composed[121];
 static void scan_input(void) {
@@ -160,7 +160,7 @@ static void ui_worker(void *unused) {
     LightLock_Lock(&ui_lock); ui_ready=true; ui_opened=opened; LightLock_Unlock(&ui_lock);
     if (!opened) return;
     LinkView view;
-    uint8_t photos[VIEW_AVATAR_SIZE];
+    static uint8_t photos[VIEW_PHOTO_SIZE];
     uint32_t awaiting=0;
     bool have_view=false, drag=false;
     int touch_x=0,touch_y=0,drag_y=0;
@@ -346,7 +346,7 @@ U32 i3_ctr5_input(wasmModuleInstance *i) {
            ((keys&KEY_L)?64:0)|((keys&KEY_R)?128:0)|((keys&KEY_X)?256:0);
 }
 void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 avatar,U32 an) {
-    if (tn!=sizeof(LinkView) || bn || (an && an!=VIEW_AVATAR_SIZE)) trap(trapUnreachable);
+    if (tn!=sizeof(LinkView) || bn || (an && an!=VIEW_PHOTO_SIZE)) trap(trapUnreachable);
     if (!graphics_active) {
         workspace=true;
         LightLock_Init(&ui_lock);

@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
-enum { VIEW_ROWS = 3, VIEW_MESSAGES = 6, VIEW_AVATAR_STRIDE = 4801, VIEW_AVATAR_SIZE = VIEW_ROWS * VIEW_AVATAR_STRIDE };
+enum { VIEW_ROWS = 3, VIEW_MESSAGES = 6, VIEW_AVATAR_STRIDE = 4801, VIEW_AVATAR_SIZE = VIEW_ROWS * VIEW_AVATAR_STRIDE, VIEW_PHOTO_SIZE = (VIEW_ROWS+VIEW_MESSAGES)*VIEW_AVATAR_STRIDE };
 typedef struct { char name[121], preview[121], stamp[6]; uint8_t unread, group; } LinkViewChat;
 typedef struct { char body[121], stamp[6]; uint8_t mine; } LinkViewMessage;
 typedef struct {

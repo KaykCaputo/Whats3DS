@@ -1,0 +1,52 @@
+package inbox
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+const MediaSchema = `CREATE TABLE IF NOT EXISTS ui_media (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,kind INTEGER NOT NULL,descriptor BLOB,embedded BLOB,preview BLOB,checked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,jid,id));`
+
+type MediaKey struct{ JID, ID string }
+type Media struct {
+	Kind                          int
+	Descriptor, Embedded, Preview []byte
+	Checked                       int64
+}
+
+func (s Store) SaveMedia(ctx context.Context, q Execer, key MediaKey, m Media) error {
+	if key.ID == "" || (len(m.Descriptor) == 0 && len(m.Embedded) == 0) {
+		return nil
+	}
+	var err error
+	key.JID, err = Canonical(ctx, q, key.JID)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO ui_media(account,jid,id,kind,descriptor,embedded) VALUES(?,?,?,?,?,?) ON CONFLICT(account,jid,id) DO UPDATE SET descriptor=COALESCE(excluded.descriptor,ui_media.descriptor),embedded=COALESCE(excluded.embedded,ui_media.embedded),checked=CASE WHEN ui_media.preview IS NULL THEN 0 ELSE ui_media.checked END`, s.Account, key.JID, key.ID, m.Kind, m.Descriptor, m.Embedded)
+	return err
+}
+func (s Store) Media(ctx context.Context, key MediaKey) (Media, error) {
+	var m Media
+	err := s.DB.QueryRowContext(ctx, `SELECT kind,descriptor,embedded,preview,checked FROM ui_media WHERE account=? AND jid=? AND id=?`, s.Account, key.JID, key.ID).Scan(&m.Kind, &m.Descriptor, &m.Embedded, &m.Preview, &m.Checked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Media{}, nil
+	}
+	return m, err
+}
+func (s Store) FinishMedia(ctx context.Context, key MediaKey, preview []byte, checked int64) error {
+	j, err := Canonical(ctx, s.DB, key.JID)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `UPDATE ui_media SET preview=?,checked=? WHERE account=? AND jid=? AND id=?`, preview, checked, s.Account, j, key.ID)
+	return err
+}
+func (s Store) MediaPreview(ctx context.Context, key MediaKey) (preview []byte, available bool, checked int64, err error) {
+	err = s.DB.QueryRowContext(ctx, `SELECT preview,1,checked FROM ui_media WHERE account=? AND jid=? AND id=?`, s.Account, key.JID, key.ID).Scan(&preview, &available, &checked)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}

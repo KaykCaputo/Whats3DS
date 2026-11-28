@@ -71,7 +71,10 @@ func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message,
 			return err
 		}
 	}
-	return s.Save(ctx, q, inbox.Message{JID: j, ID: e.Info.ID, Sender: sender, Body: body(e.Message), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}, live)
+	if err := s.Save(ctx, q, inbox.Message{JID: j, ID: e.Info.ID, Sender: sender, Body: body(e.Message), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}, live); err != nil {
+		return err
+	}
+	return captureMedia(ctx, s, q, e)
 }
 
 // AttachInbox registers before connection so early history and messages are not lost.

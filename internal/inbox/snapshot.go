@@ -12,6 +12,7 @@ const ViewMessages = 6
 const ViewText = 120
 const AvatarStride = 1 + AvatarSide*AvatarSide*3
 const ViewAvatarSize = ViewRows * AvatarStride
+const ViewPhotoSize = (ViewRows + ViewMessages) * AvatarStride
 const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+6+1) + 2*121
 
 type ViewChat struct {
@@ -89,7 +90,7 @@ func (v View) Encode() []byte {
 // PutViewAvatar writes a fixed-size slot. A missing photo is represented by a
 // zero presence byte, not by a black thumbnail.
 func PutViewAvatar(packet []byte, row int, rgb []byte) {
-	if len(packet) != ViewAvatarSize || row < 0 || row >= ViewRows {
+	if (len(packet) != ViewAvatarSize && len(packet) != ViewPhotoSize) || row < 0 || row >= len(packet)/AvatarStride {
 		return
 	}
 	at := row * AvatarStride
