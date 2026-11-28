@@ -12,6 +12,7 @@ import (
 const Schema = `CREATE TABLE IF NOT EXISTS ui_chats (account TEXT NOT NULL, jid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, avatar BLOB, avatar_checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,jid));
 CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_messages_order ON ui_messages(account,jid,stamp DESC,id DESC);
+CREATE TABLE IF NOT EXISTS ui_history_pins (account TEXT NOT NULL, jid TEXT NOT NULL, pin INTEGER NOT NULL, PRIMARY KEY(account,jid));
 CREATE INDEX IF NOT EXISTS ui_chats_order ON ui_chats(account,updated DESC,jid);`
 
 type Store struct {
@@ -21,6 +22,7 @@ type Store struct {
 type Chat struct {
 	JID, Name string
 	Unread    int
+	Pinned    bool
 	Preview   string
 	Stamp     int64
 }
@@ -79,7 +81,14 @@ func (s Store) Save(ctx context.Context, q Execer, m Message, live bool) error {
 	return err
 }
 func (s Store) Chats(ctx context.Context, offset, filter int) ([]Chat, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT c.jid,c.name,c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated FROM ui_chats c WHERE c.account=? AND (?=0 OR (?=1 AND c.unread>0) OR (?=2 AND c.jid LIKE '%@g.us')) ORDER BY c.updated DESC,c.jid LIMIT 3 OFFSET ?`, s.Account, filter, filter, filter, offset)
+	rows, err := s.DB.QueryContext(ctx, `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.first_name,''),NULLIF(a.first_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),CASE WHEN c.rank>=3 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(c.name,''),''),c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE(pa.pinned,pp.pinned,h.pin>0,0) AS is_pinned FROM ui_chats c
+LEFT JOIN whatsmeow_lid_map l ON c.jid=l.pn||'@s.whatsapp.net'
+LEFT JOIN whatsmeow_contacts p ON p.our_jid=c.account AND p.their_jid=c.jid
+LEFT JOIN whatsmeow_contacts a ON a.our_jid=c.account AND a.their_jid=l.lid||'@lid'
+LEFT JOIN whatsmeow_chat_settings pp ON pp.our_jid=c.account AND pp.chat_jid=c.jid
+LEFT JOIN whatsmeow_chat_settings pa ON pa.our_jid=c.account AND pa.chat_jid=l.lid||'@lid'
+LEFT JOIN ui_history_pins h ON h.account=c.account AND h.jid=c.jid
+WHERE c.account=? AND (?=0 OR (?=1 AND c.unread>0) OR (?=2 AND c.jid LIKE '%@g.us')) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN COALESCE(h.pin,0) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT 3 OFFSET ?`, s.Account, filter, filter, filter, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +96,7 @@ func (s Store) Chats(ctx context.Context, offset, filter int) ([]Chat, error) {
 	var out []Chat
 	for rows.Next() {
 		var c Chat
-		if err = rows.Scan(&c.JID, &c.Name, &c.Unread, &c.Preview, &c.Stamp); err != nil {
+		if err = rows.Scan(&c.JID, &c.Name, &c.Unread, &c.Preview, &c.Stamp, &c.Pinned); err != nil {
 			return nil, err
 		}
 		if c.Name == "" {

@@ -315,7 +315,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				if ch.Stamp > 0 {
 					stamp = time.Unix(ch.Stamp, 0).Format("15:04")
 				}
-				view.Chats = append(view.Chats, inbox.ViewChat{Name: ch.Name, Preview: ch.Preview, Stamp: stamp, Unread: ch.Unread, Group: strings.HasSuffix(ch.JID, "@g.us")})
+				view.Chats = append(view.Chats, inbox.ViewChat{Name: ch.Name, Preview: ch.Preview, Stamp: stamp, Unread: ch.Unread, Group: strings.HasSuffix(ch.JID, "@g.us"), Pinned: ch.Pinned})
 				if photo, checked, err := s.Avatar(ctx, ch.JID); err == nil {
 					inbox.PutViewAvatar(photos, row, photo)
 					if online && !composing && !pending && !avatarPending && now.After(backgroundAt) && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {

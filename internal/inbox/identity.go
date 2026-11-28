@@ -38,6 +38,8 @@ const mergeChat = `INSERT INTO ui_chats(account,jid,name,rank,updated,unread,ava
  avatar=CASE WHEN excluded.avatar_checked>ui_chats.avatar_checked THEN excluded.avatar ELSE ui_chats.avatar END,
  avatar_checked=max(ui_chats.avatar_checked,excluded.avatar_checked)`
 const mergeMessages = `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,body,stamp,outgoing) SELECT account,?,id,sender,body,stamp,outgoing FROM ui_messages WHERE account=? AND jid=?`
+const mergePins = `INSERT INTO ui_history_pins(account,jid,pin) SELECT account,?,pin FROM ui_history_pins WHERE account=? AND jid=? ON CONFLICT(account,jid) DO UPDATE SET pin=max(ui_history_pins.pin,excluded.pin)`
+const deleteAliasPins = `DELETE FROM ui_history_pins WHERE account=? AND jid=?`
 const deleteAliasMessages = `DELETE FROM ui_messages WHERE account=? AND jid=?`
 const deleteAliasChat = `DELETE FROM ui_chats WHERE account=? AND jid=?`
 
@@ -70,13 +72,13 @@ func (s Store) Reconcile(ctx context.Context) error {
 		// A mapping may have changed since the scan; resolve it again in the transaction.
 		target, err := Canonical(ctx, tx, p[0])
 		if err == nil && target != p[0] {
-			for _, query := range []string{mergeChat, mergeMessages} {
+			for _, query := range []string{mergeChat, mergeMessages, mergePins} {
 				if _, err = tx.ExecContext(ctx, query, target, s.Account, p[0]); err != nil {
 					break
 				}
 			}
 			if err == nil {
-				for _, query := range []string{deleteAliasMessages, deleteAliasChat} {
+				for _, query := range []string{deleteAliasMessages, deleteAliasChat, deleteAliasPins} {
 					if _, err = tx.ExecContext(ctx, query, s.Account, p[0]); err != nil {
 						break
 					}

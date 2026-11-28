@@ -17,7 +17,7 @@ const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+6+1) + 2*121
 type ViewChat struct {
 	Name, Preview, Stamp string
 	Unread               int
-	Group                bool
+	Group, Pinned        bool
 }
 type ViewMessage struct {
 	Body, Stamp string
@@ -63,6 +63,9 @@ func (v View) Encode() []byte {
 		b[at] = byte(min(max(c.Unread, 0), 255))
 		if c.Group {
 			b[at+1] = 1
+		}
+		if c.Pinned {
+			b[at+1] |= 2
 		}
 		at += 2
 	}

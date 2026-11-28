@@ -89,6 +89,41 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report fu
 			if e.Data == nil {
 				return
 			}
+			contacts := e.Data.GetInlineContacts()
+			for start := 0; start < len(contacts); start += 24 {
+				err = transaction(ctx, db, func(tx *sql.Tx) error {
+					for _, contact := range contacts[start:min(start+24, len(contacts))] {
+						n := contact.GetFullName()
+						rank := 4
+						if n == "" {
+							n = contact.GetFirstName()
+						}
+						if n == "" {
+							n = contact.GetUsername()
+							rank = 2
+						}
+						if n == "" {
+							continue
+						}
+						for _, id := range []string{contact.GetPnJID(), contact.GetLidJID()} {
+							jid, parseErr := types.ParseJID(id)
+							if parseErr == nil && supported(jid) {
+								if err := s.Name(ctx, tx, jid.ToNonAD().String(), n, rank); err != nil {
+									return err
+								}
+							}
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					break
+				}
+				runtime.Gosched()
+			}
+			if err != nil {
+				break
+			}
 			names := e.Data.GetPushnames()
 			for start := 0; start < len(names); start += 24 {
 				end := min(start+24, len(names))
@@ -116,8 +151,23 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report fu
 				if parseErr != nil || !supported(jid) {
 					continue
 				}
-				if err = s.Name(ctx, db, jid.ToNonAD().String(), conv.GetName(), 2); err != nil {
+				n, rank := conv.GetName(), 2
+				if jid.Server == types.GroupServer && n != "" {
+					rank = 4
+				}
+				if n == "" {
+					n = conv.GetDisplayName()
+				}
+				if n == "" {
+					n = conv.GetUsername()
+				}
+				if err = s.Name(ctx, db, jid.ToNonAD().String(), n, rank); err != nil {
 					break
+				}
+				if conv.Pinned != nil {
+					if err = s.HistoryPin(ctx, jid.ToNonAD().String(), conv.GetPinned()); err != nil {
+						break
+					}
 				}
 				// Release the single SQLite connection between small batches so
 				// UI reads, protocol writes and outgoing messages can proceed.
@@ -159,6 +209,10 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report fu
 					n = e.Action.GetFirstName()
 				}
 				err = s.Name(ctx, db, e.JID.ToNonAD().String(), n, 4)
+			}
+		case *events.BusinessName:
+			if supported(e.JID) {
+				err = s.Name(ctx, db, e.JID.ToNonAD().String(), e.NewBusinessName, 3)
 			}
 		case *events.Picture:
 			if supported(e.JID) {

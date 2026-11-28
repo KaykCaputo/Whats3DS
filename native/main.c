@@ -151,7 +151,7 @@ static void top_screen(void) {
     while (title[0] && width(title)*1.3f>345) trim_char(title);
     label(41, 0, title, white, .65f);
     label(41, 17,
-          (live.chats[active].group ? "Group conversation" : "Private conversation"),
+          ((live.chats[active].group & 1) ? "Group conversation" : "Private conversation"),
           muted, .44f);
     box(0, 222, 400, 18, surface);
     C2D_DrawCircleSolid(12, 231, 0, 3, muted);
@@ -246,6 +246,9 @@ static void lower_screen(void) {
             char name[121]; snprintf(name,sizeof name,"%s",c->name);
             while (name[0] && width(name)*1.22f>220) trim_char(name);
             label(48, y + 1, name, ink, .61f);
+            if ((live.chats[id].group & 2)) {
+                box(270,y+24,9,5,muted); box(273,y+20,3,13,muted);
+            }
             label(276, y + 3,
                   live.chats[id].stamp,
                   c->unread ? accent : muted, .44f);
