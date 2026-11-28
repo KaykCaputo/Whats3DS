@@ -13,6 +13,12 @@ const Schema = `CREATE TABLE IF NOT EXISTS ui_chats (account TEXT NOT NULL, jid 
 CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_messages_order ON ui_messages(account,jid,stamp DESC,id DESC);
 CREATE TABLE IF NOT EXISTS ui_history_pins (account TEXT NOT NULL, jid TEXT NOT NULL, pin INTEGER NOT NULL, PRIMARY KEY(account,jid));
+CREATE TABLE IF NOT EXISTS ui_companion_recovery (account TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,source));
+CREATE TABLE IF NOT EXISTS ui_contact_sync (account TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ui_pin_sync (account TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ui_pin_overrides (account TEXT NOT NULL,jid TEXT NOT NULL,pinned INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,jid));
+CREATE TABLE IF NOT EXISTS ui_opened_photos (account TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(account,id));
+CREATE TABLE IF NOT EXISTS ui_receipts (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_chats_order ON ui_chats(account,updated DESC,jid);`
 
 type Store struct {
@@ -30,6 +36,10 @@ type Message struct {
 	JID, ID, Sender, Body string
 	Stamp                 int64
 	Outgoing              bool
+	Receipt               ReceiptState
+	Media                 Media
+	HasMedia              bool
+	HasPreview            bool
 }
 type Execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -68,30 +78,63 @@ func (s Store) Save(ctx context.Context, q Execer, m Message, live bool) error {
 	if err := s.Name(ctx, q, m.JID, "", 0); err != nil {
 		return err
 	}
-	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), Limit(m.Body, 4096), m.Stamp, m.Outgoing)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err != nil || n == 0 {
+	inserted, err := s.InsertMessage(ctx, q, m)
+	if err != nil || !inserted {
 		return err
 	}
 	unread := 0
 	if live && !m.Outgoing {
 		unread = 1
 	}
-	_, err = q.ExecContext(ctx, `UPDATE ui_chats SET updated=max(updated,?),unread=unread+? WHERE account=? AND jid=?`, m.Stamp, unread, s.Account, m.JID)
+	return s.UpdateChat(ctx, q, m.JID, m.Stamp, unread)
+}
+
+// InsertMessage writes to an existing, canonical conversation. History
+// imports can reuse that conversation for the entire transaction.
+func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, error) {
+	if m.JID == "" || m.ID == "" || m.Body == "" {
+		return false, nil
+	}
+	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), Limit(m.Body, 4096), m.Stamp, m.Outgoing)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+func (s Store) UpdateChat(ctx context.Context, q Execer, jid string, stamp int64, unread int) error {
+	_, err := q.ExecContext(ctx, `UPDATE ui_chats SET updated=max(updated,?),unread=unread+? WHERE account=? AND jid=?`, stamp, unread, s.Account, jid)
 	return err
 }
-func (s Store) Chats(ctx context.Context, offset, filter int) ([]Chat, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.first_name,''),NULLIF(a.first_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),CASE WHEN c.rank>=3 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(c.name,''),''),c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE(pa.pinned,pp.pinned,h.pin>0,0) AS is_pinned FROM ui_chats c
+
+func (s Store) Chats(ctx context.Context, offset, filter int, search string) ([]Chat, error) {
+	query := `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),NULLIF(p.first_name,''),NULLIF(a.first_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),NULLIF(c.name,''),'') AS display_name,c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE((SELECT o.pinned FROM ui_pin_overrides o WHERE o.account=c.account AND (o.jid=c.jid OR o.jid=l.lid||'@lid') ORDER BY o.stamp DESC LIMIT 1),COALESCE(pa.pinned,0) OR COALESCE(pp.pinned,0) OR COALESCE(h.pin,0)>0,0) AS is_pinned FROM ui_chats c
 LEFT JOIN whatsmeow_lid_map l ON l.pn=substr(c.jid,1,instr(c.jid,'@')-1) AND c.jid LIKE '%@s.whatsapp.net'
 LEFT JOIN whatsmeow_contacts p ON p.our_jid=c.account AND p.their_jid=c.jid
 LEFT JOIN whatsmeow_contacts a ON a.our_jid=c.account AND a.their_jid=l.lid||'@lid'
 LEFT JOIN whatsmeow_chat_settings pp ON pp.our_jid=c.account AND pp.chat_jid=c.jid
 LEFT JOIN whatsmeow_chat_settings pa ON pa.our_jid=c.account AND pa.chat_jid=l.lid||'@lid'
 LEFT JOIN ui_history_pins h ON h.account=c.account AND h.jid=c.jid
-WHERE c.account=? AND (?=0 OR (?=1 AND c.unread>0) OR (?=2 AND c.jid LIKE '%@g.us')) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN COALESCE(h.pin,0) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT 3 OFFSET ?`, s.Account, filter, filter, filter, offset)
+WHERE c.account=?1 AND (c.updated>0 OR is_pinned) AND (?2=0 OR (?3=1 AND c.unread>0) OR (?4=2 AND c.jid LIKE '%@g.us')) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN COALESCE(h.pin,0) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT 3 OFFSET ?5`
+	args := []any{s.Account, filter, filter, filter, offset}
+	if search != "" {
+		query = strings.Replace(query, " AND (c.updated>0 OR is_pinned)", "", 1)
+		// Include synced address-book entries even when they have no message history.
+		query = strings.Replace(query, "FROM ui_chats c", `FROM (
+SELECT account,jid,name,rank,unread,updated FROM ui_chats WHERE account=?1
+UNION ALL
+SELECT DISTINCT cp.our_jid,COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid),'',0,0,0
+FROM whatsmeow_contacts cp
+LEFT JOIN whatsmeow_lid_map lm ON lm.lid=substr(cp.their_jid,1,instr(cp.their_jid,'@')-1) AND cp.their_jid LIKE '%@lid'
+WHERE cp.our_jid=?1 AND instr(cp.their_jid,':')=0
+AND NOT EXISTS (SELECT 1 FROM ui_chats existing WHERE existing.account=cp.our_jid
+AND existing.jid=COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid))
+) c`, 1)
+		query = strings.Replace(query, " ORDER BY is_pinned", ` AND (instr(lower(display_name),lower(?6))>0 OR (c.jid LIKE '%@s.whatsapp.net' AND instr(substr(c.jid,1,instr(c.jid,'@')-1),ltrim(?6,'+'))>0 AND ltrim(?6,'+')<>'')) ORDER BY is_pinned`, 1)
+		args = append(args, search)
+	}
+	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +158,10 @@ WHERE c.account=? AND (?=0 OR (?=1 AND c.unread>0) OR (?=2 AND c.jid LIKE '%@g.u
 	return out, rows.Err()
 }
 func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,sender,body,stamp,outgoing FROM ui_messages WHERE account=? AND jid=? ORDER BY stamp DESC,id DESC LIMIT 6 OFFSET ?`, s.Account, jid, offset)
+	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.sender,m.body,m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0)
+FROM ui_messages m LEFT JOIN ui_receipts r ON (r.account,r.jid,r.id)=(m.account,m.jid,m.id)
+LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)
+WHERE m.account=? AND m.jid=? ORDER BY m.stamp DESC,m.id DESC LIMIT 6 OFFSET ?`, s.Account, jid, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -123,9 +169,10 @@ func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message,
 	var out []Message
 	for rows.Next() {
 		m := Message{JID: jid}
-		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.Stamp, &m.Outgoing); err != nil {
+		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked); err != nil {
 			return nil, err
 		}
+		m.HasMedia = m.Media.Kind != 0
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -169,4 +216,12 @@ func ConsoleText(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// OldestMessage anchors the next page requested from the primary phone.
+func (s Store) OldestMessage(ctx context.Context, jid string) (Message, error) {
+	m := Message{JID: jid}
+	err := s.DB.QueryRowContext(ctx, `SELECT id,stamp,outgoing FROM ui_messages
+WHERE account=? AND jid=? ORDER BY stamp ASC,id ASC LIMIT 1`, s.Account, jid).Scan(&m.ID, &m.Stamp, &m.Outgoing)
+	return m, err
 }

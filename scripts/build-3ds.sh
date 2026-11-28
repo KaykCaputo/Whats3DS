@@ -6,6 +6,9 @@ jobs=${JOBS:-4}
 rev=ff9178509f278e7e958fb0850adabd1bdac1fc2a
 tools=build/tools
 mkdir -p "$tools" build/sqlite3
+# Keep the generated C sources and their ARM objects from the same WASM build.
+exec 9>build/link-build.lock
+flock 9
 go mod download
 if [ ! -d "$tools/w2c2/.git" ]; then
     git clone --quiet https://github.com/turbolent/w2c2 "$tools/w2c2"
@@ -28,9 +31,22 @@ if [ ! -f "$compat/.ready" ]; then
     sed -i '/errno == syscall.EHOSTDOWN ||/d' "$compat/exhttp/networkerror.go"
     touch "$compat/.ready"
 fi
+# Apply the console's receive and history budgets without editing the Go cache.
+meow=$(go list -m -f '{{.Dir}}' go.mau.fi/whatsmeow)
+meow_console="$root/build/tools/$(basename "$meow")-console"
+meow_patch="$root/scripts/whatsmeow-console.patch"
+if [ ! -f "$meow_console/.console.patch" ] || ! cmp -s "$meow_patch" "$meow_console/.console.patch"; then
+    meow_stage=$(mktemp -d "$root/build/tools/whatsmeow-console.XXXXXX")
+    cp -R "$meow/." "$meow_stage/"
+    chmod -R u+w "$meow_stage"
+    patch -d "$meow_stage" -p1 --batch < "$meow_patch"
+    cp "$meow_patch" "$meow_stage/.console.patch"
+    rm -rf "$meow_console"
+    mv "$meow_stage" "$meow_console"
+fi
 cp go.mod build/wasi.mod
 cp go.sum build/wasi.sum
-go mod edit -modfile=build/wasi.mod "-replace=go.mau.fi/util=$compat"
+go mod edit -modfile=build/wasi.mod "-replace=go.mau.fi/util=$compat" "-replace=go.mau.fi/whatsmeow=$meow_console"
 GOFIPS140=v1.0.0 GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -modfile=build/wasi.mod \
     -trimpath -ldflags='-s -w' -o build/link-next.wasm ./cmd/consolelink
 if ! cmp -s build/link-next.wasm build/link.wasm || [ ! -f build/link-c/.packed ] || [ scripts/pack-link.py -nt build/link-c/.packed ]; then

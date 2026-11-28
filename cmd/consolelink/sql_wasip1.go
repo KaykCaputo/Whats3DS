@@ -48,6 +48,9 @@ func colbytes(s, i, kind int32, data *byte, n uint32) int32
 //go:wasmimport ctr changes
 func changes() int32
 
+//go:wasmimport ctr totalchanges
+func totalChanges() uint64
+
 //go:wasmimport ctr lastid
 func lastid() int64
 
@@ -94,7 +97,8 @@ func bindings(s int32, args []driver.NamedValue) error {
 	for _, a := range args {
 		var kind int32
 		var n int64
-		var b []byte
+		var data *byte
+		var size int
 		switch v := a.Value.(type) {
 		case nil:
 			kind = 5
@@ -108,40 +112,40 @@ func bindings(s int32, args []driver.NamedValue) error {
 			}
 		case []byte:
 			kind = 4
-			b = v
-			if b == nil {
+			data, size = unsafe.SliceData(v), len(v)
+			if v == nil {
 				kind = 5
 			}
 		case string:
 			kind = 3
-			b = []byte(v)
+			data, size = unsafe.StringData(v), len(v)
 		case time.Time:
 			kind = 3
-			b = []byte(v.Format(time.RFC3339Nano))
+			text := v.Format(time.RFC3339Nano)
+			data, size = unsafe.StringData(text), len(text)
 		default:
 			return fmt.Errorf("unsupported SQLite value %T", v)
 		}
-		if err := sqlError(bind(s, int32(a.Ordinal), kind, n, unsafe.SliceData(b), uint32(len(b)))); err != nil {
+		if err := sqlError(bind(s, int32(a.Ordinal), kind, n, data, uint32(size))); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 func (connection) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
-	b := []byte(q)
-	for len(b) > 0 {
+	for len(q) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var used uint32
-		s := prepare(unsafe.SliceData(b), uint32(len(b)), &used)
+		s := prepare(unsafe.StringData(q), uint32(len(q)), &used)
 		if s < 0 {
 			return nil, sqlError(-s)
 		}
 		if used == 0 {
 			return nil, errors.New("SQLite consumed no SQL")
 		}
-		b = b[used:]
+		q = q[used:]
 		if s == 0 {
 			continue
 		}

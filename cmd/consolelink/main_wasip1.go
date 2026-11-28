@@ -155,9 +155,9 @@ func run() error {
 	limit, gc := int64(14<<20), 40
 	switch pages := membudget(); {
 	case pages >= 640:
-		limit, gc = 20<<20, 80
+		limit, gc = 16<<20, 55
 	case pages >= 576:
-		limit, gc = 17<<20, 60
+		limit, gc = 15<<20, 45
 	}
 	debug.SetMemoryLimit(limit)
 	debug.SetGCPercent(gc)
@@ -180,6 +180,16 @@ func run() error {
 		return fmt.Errorf("load saved device: %w", err)
 	}
 	store.SetOSInfo("Whats3DS", [3]uint32{0, 1, 0})
+	// Keep the first download useful on the original console’s memory budget.
+	history := store.DeviceProps.HistorySyncConfig
+	history.InlineInitialPayloadInE2EeMsg = new(false)
+	history.RecentSyncDaysLimit = new(uint32(30))
+	history.FullSyncDaysLimit = new(uint32(30))
+	history.FullSyncSizeMbLimit = new(uint32(3))
+	history.InitialSyncMaxMessagesPerChat = new(uint32(24))
+	history.ThumbnailSyncDaysLimit = new(uint32(30))
+	history.OnDemandReady = new(true)
+	history.SupportInlineContacts = new(true)
 	transport := &http.Transport{DisableKeepAlives: true, TLSHandshakeTimeout: 20 * time.Second, ResponseHeaderTimeout: 30 * time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("plain HTTP disabled") }, DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil || port != "443" || !allowedHost(host) {
@@ -221,6 +231,12 @@ func run() error {
 		return nil
 	}}
 	client := whatsapp.NewClient(device, httpClient)
+	client.SynchronousAck = true
+	feed := &historyFeed{}
+	feed.attach(client)
+	// The inbox reads saved contacts and pinned settings from the protocol
+	// store. Let Whatsmeow bulk-import a contact snapshot in one pass.
+	client.EmitAppStateEventsOnFullSync = false
 	storage := inbox.Store{DB: db}
 	if err := storage.Init(ctx); err != nil {
 		return fmt.Errorf("initialize inbox: %w", err)
@@ -232,7 +248,8 @@ func run() error {
 		default:
 		}
 	}
-	handler := whatsapp.AttachInbox(ctx, client, db, report)
+	once := &whatsapp.OncePhotos{}
+	handler := whatsapp.AttachInbox(ctx, client, db, once, report)
 	defer func() { cancel(); client.Disconnect(); client.RemoveEventHandler(handler) }()
 	err = whatsapp.ConnectWithStatus(ctx, client, func(code string) error {
 		if code == "" {
@@ -266,7 +283,7 @@ func run() error {
 		return errors.New("missing authenticated identity")
 	}
 	storage.Account = device.ID.String()
-	return workspace(ctx, client, httpClient, storage, reports)
+	return workspace(ctx, client, httpClient, storage, once, feed, reports)
 }
 func allowedHost(host string) bool {
 	host = strings.ToLower(host)
@@ -277,6 +294,10 @@ func allowedHost(host string) bool {
 	}
 	return false
 }
+
+//go:wasmimport ctr relink
+func relink()
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "Session failed:", err)

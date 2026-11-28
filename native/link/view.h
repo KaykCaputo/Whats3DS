@@ -2,7 +2,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
-enum { VIEW_ROWS = 3, VIEW_MESSAGES = 6, VIEW_AVATAR_STRIDE = 4801, VIEW_AVATAR_SIZE = VIEW_ROWS * VIEW_AVATAR_STRIDE, VIEW_PHOTO_SIZE = (VIEW_ROWS+VIEW_MESSAGES+1)*VIEW_AVATAR_STRIDE };
+enum { VIEW_ROWS = 3, VIEW_MESSAGES = 6, VIEW_MEDIA_SLOTS = 3, VIEW_AVATAR_STRIDE = 4801, VIEW_AVATAR_SIZE = VIEW_ROWS * VIEW_AVATAR_STRIDE, VIEW_MEDIA_SIDE = 48, VIEW_MEDIA_STRIDE = 1 + VIEW_MEDIA_SIDE*VIEW_MEDIA_SIDE*4, VIEW_ACTIVE_AVATAR_OFFSET = VIEW_AVATAR_SIZE+VIEW_MEDIA_SLOTS*VIEW_MEDIA_STRIDE, VIEW_PHOTO_SIZE = VIEW_ACTIVE_AVATAR_OFFSET+VIEW_AVATAR_STRIDE };
+enum { VIEWER_WIDTH = 400, VIEWER_HEIGHT = 240 };
 typedef struct { char name[121], preview[121], stamp[6]; uint8_t unread, group; } LinkViewChat;
 typedef struct { char body[121], stamp[6]; uint8_t mine; } LinkViewMessage;
 typedef struct {
@@ -16,7 +17,9 @@ _Static_assert(sizeof(LinkView) == 1887, "Go/native snapshot ABI mismatch");
 bool link_ui_open(void);
 void link_ui_close(void);
 void link_ui_draw(const LinkView *view, const uint8_t *avatars);
+void link_ui_set_viewer(uint8_t *pixels, uint32_t width, uint32_t height);
 bool link_ui_redraw(void);
+uint32_t link_ui_visible_media(void);
 void link_ui_busy(bool busy);
 bool link_ui_editing(void);
 bool link_ui_scrollable(int y);

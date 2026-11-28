@@ -151,6 +151,10 @@ static LightLock ui_lock;
 static bool ui_stop, ui_ready, ui_opened, ui_snapshot;
 static LinkView ui_view;
 static uint8_t ui_photos[VIEW_PHOTO_SIZE];
+static uint8_t *ui_viewer_pixels;
+static uint32_t ui_viewer_width, ui_viewer_height;
+static bool ui_viewer_pending;
+static uint32_t ui_revision, ui_drawn_revision, ui_media_mask;
 static uint32_t ui_action, ui_issued, ui_consumed, ui_snapshot_ack;
 static char ui_composed[121];
 static bool ui_exit_requested;
@@ -168,7 +172,7 @@ static void ui_worker(void *unused) {
     if (!opened) return;
     LinkView view;
     static uint8_t photos[VIEW_PHOTO_SIZE];
-    uint32_t awaiting=0, deferred=0;
+    uint32_t awaiting=0, deferred=0, revision=0;
     bool have_view=false, drag=false, dirty=false, busy=false;
     int touch_x=0,touch_y=0,drag_y=0;
     bool moved=false;
@@ -182,8 +186,18 @@ static void ui_worker(void *unused) {
         if (gap>ui_max_gap) ui_max_gap=gap;
         stop=ui_stop; available=ui_action==0;
         bool snapshot=ui_snapshot;
+        bool viewer_update=ui_viewer_pending;
+        uint8_t *viewer_pixels=NULL;
+        uint32_t viewer_width=0, viewer_height=0;
+        if (viewer_update) {
+            viewer_pixels=ui_viewer_pixels;
+            viewer_width=ui_viewer_width;
+            viewer_height=ui_viewer_height;
+            ui_viewer_pixels=NULL;
+            ui_viewer_pending=false;
+        }
         if (snapshot) {
-            view=ui_view; memcpy(photos,ui_photos,sizeof photos);
+            view=ui_view; revision=ui_revision; memcpy(photos,ui_photos,sizeof photos);
             ui_snapshot=false; have_view=true;
             if (awaiting && awaiting == ui_snapshot_ack) {
                 u64 latency=now-awaiting_at;
@@ -192,7 +206,14 @@ static void ui_worker(void *unused) {
             }
         }
         LightLock_Unlock(&ui_lock);
-        if (stop) break;
+        if (stop) {
+            free(viewer_pixels);
+            break;
+        }
+        if (viewer_update) {
+            link_ui_set_viewer(viewer_pixels,viewer_width,viewer_height);
+            dirty=true;
+        }
         if (snapshot) { link_ui_draw(&view,photos); dirty=true; }
         hidScanInput();
         touchPosition touch={0};
@@ -229,7 +250,7 @@ static void ui_worker(void *unused) {
             if (link_ui_editing() && !deferred) {
                 action=link_ui_input(keys,touch.px,touch.py);
                 if (action) dirty=true;
-                if (action==16 || action==1024) deferred=action;
+                if (action==16 || action==1024 || action==0x4000 || action==0x8000) deferred=action;
                 action=0;
             } else if (available && !awaiting) {
                 action=deferred;
@@ -241,11 +262,12 @@ static void ui_worker(void *unused) {
                 if (gesture) deferred=gesture;
                 else if (keys & directions) deferred=(keys&KEY_UP)?1:(keys&KEY_DOWN)?2:(keys&KEY_LEFT)?4:8;
             }
+            if (action==2048) dirty=true;
             if (action && action!=2048) {
                 LightLock_Lock(&ui_lock);
                 ui_action=action;
                 ++ui_issued;
-                if (action==16 || action==1024) link_ui_draft(ui_composed,sizeof ui_composed);
+                if (action==16 || action==1024 || action==0x4000) link_ui_draft(ui_composed,sizeof ui_composed);
                 awaiting=(action!=512 && action!=32)?ui_issued:0;
                 ui_wait_started=awaiting?now:0;
                 LightLock_Unlock(&ui_lock);
@@ -260,7 +282,11 @@ static void ui_worker(void *unused) {
             bool drawn=link_ui_redraw();
             u64 elapsed=osGetTime()-started;
             LightLock_Lock(&ui_lock);
-            if (drawn) ++ui_frames; else ++ui_gpu_busy;
+            if (drawn) {
+                ++ui_frames;
+                ui_drawn_revision=revision;
+                ui_media_mask=link_ui_visible_media();
+            } else ++ui_gpu_busy;
             if (elapsed>ui_max_draw) ui_max_draw=elapsed;
             LightLock_Unlock(&ui_lock);
             if (drawn) dirty=false;
@@ -322,19 +348,16 @@ static void present(void) {
 
 static void pairing_screen(const char *status, bool qr_visible) {
     consoleSelect(&top_console);
-    // Standard console colours work without allocating a Citro2D context.
-    printf("\x1b[0m\x1b[30;47m\x1b[2J\x1b[H"
-           "\x1b[97;42m\x1b[2;1H  WHATS3DS                                      "
-           "\x1b[30;47m\x1b[6;3HTo use WhatsApp on your Nintendo 3DS:"
-           "\x1b[9;3H1. Open WhatsApp on your phone."
-           "\x1b[12;3H2. Tap Menu or Settings, then"
-           "\x1b[13;6HLinked devices."
-           "\x1b[16;3H3. Choose Link a device and scan"
-           "\x1b[17;6Hthe QR code on the lower screen."
-           "\x1b[20;3H\x1b[32;47m%s"
-           "\x1b[23;3H\x1b[30;47m%s"
-           "\x1b[27;3HB or START: cancel\x1b[0m",
-           qr_visible ? "Scan the QR code to continue." : "Secure device connection",
+    printf("\x1b[0m\x1b[97;40m\x1b[2J\x1b[H"
+           "\x1b[97;42m\x1b[2;1H  Whats3DS                                        "
+           "\x1b[97;40m\x1b[6;4HLink your phone"
+           "\x1b[37;40m\x1b[9;4H1  Open WhatsApp on your phone."
+           "\x1b[12;4H2  Select Linked devices."
+           "\x1b[15;4H3  Tap Link a device and scan below."
+           "\x1b[92;40m\x1b[20;4H%s"
+           "\x1b[37;40m\x1b[23;4H%-43.43s"
+           "\x1b[27;4HB / START  Cancel\x1b[0m",
+           qr_visible ? "QR code ready" : "Secure device connection",
            status);
     fflush(stdout);
 }
@@ -342,13 +365,16 @@ static void pairing_screen(const char *status, bool qr_visible) {
 void i3_ctr7_display(wasmModuleInstance *i, U32 ptr, U32 side) {
     // The bottom screen is RGB565, just like the text console used later.
     u16 *fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
-    for (size_t n = 0; n < 320 * 240; ++n) fb[n] = 0xffff;
+    for (size_t n = 0; n < 320 * 240; ++n) fb[n] = 0x10c4;
     if (side) {
         if (side > 120) trap(trapUnreachable);
         const u8 *bits = link_buffer(i, ptr, side * side);
         int scale = 232 / side;
         int left = (320 - scale * (int)side) / 2;
         int top = (240 - scale * (int)side) / 2;
+        for (int x = left-4; x < 320-left+4; ++x)
+            for (int y = top-4; y < 240-top+4; ++y)
+                fb[x*240 + 239-y] = 0xffff;
         for (U32 y = 0; y < side; ++y)
             for (U32 x = 0; x < side; ++x)
                 if (bits[y * side + x])
@@ -403,11 +429,13 @@ U32 i3_ctr5_input(wasmModuleInstance *i) {
            ((keys&KEY_L)?64:0)|((keys&KEY_R)?128:0)|((keys&KEY_X)?256:0);
 }
 void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 avatar,U32 an) {
-    if (tn!=sizeof(LinkView) || bn || (an && an!=VIEW_PHOTO_SIZE)) trap(trapUnreachable);
+    if (tn!=sizeof(LinkView) || bottom || (an && an!=VIEW_PHOTO_SIZE)) trap(trapUnreachable);
     if (!graphics_active) {
         workspace=true;
         LightLock_Init(&ui_lock);
         ui_stop=ui_ready=ui_opened=ui_snapshot=ui_exit_requested=false;
+        ui_revision=ui_drawn_revision=ui_media_mask=0;
+        ui_viewer_pixels=NULL; ui_viewer_pending=false;
         ui_action=ui_issued=ui_consumed=ui_snapshot_ack=0; ui_composed[0]=0;
         ui_loops=ui_frames=ui_gpu_busy=ui_acks=0;
         ui_max_gap=ui_max_ack=ui_max_draw=ui_wait_started=0; ui_report_at=osGetTime()+5000;
@@ -432,10 +460,36 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
     const LinkView *view=(const LinkView *)link_buffer(i,top,tn);
     const uint8_t *photos=an?link_buffer(i,avatar,an):NULL;
     LightLock_Lock(&ui_lock);
-    ui_view=*view;
+    ui_view=*view; ui_revision=bn;
     if (photos) memcpy(ui_photos,photos,sizeof ui_photos); else memset(ui_photos,0,sizeof ui_photos);
     ui_snapshot_ack=ui_consumed; ui_snapshot=true;
     LightLock_Unlock(&ui_lock);
+}
+U32 i3_ctr6_viewer(wasmModuleInstance *i,U32 ptr,U32 size,U32 width,U32 height) {
+    if (!graphics_active || width>VIEWER_WIDTH || height>VIEWER_HEIGHT ||
+        (width==0)!=(height==0) || size!=width*height*4) return 0;
+    uint8_t *pixels=NULL;
+    if (size) {
+        const uint8_t *src=link_buffer(i,ptr,size);
+        pixels=malloc(size);
+        if (!pixels) return 0;
+        memcpy(pixels,src,size);
+    }
+    LightLock_Lock(&ui_lock);
+    free(ui_viewer_pixels);
+    ui_viewer_pixels=pixels;
+    ui_viewer_width=width;
+    ui_viewer_height=height;
+    ui_viewer_pending=true;
+    LightLock_Unlock(&ui_lock);
+    return 1;
+}
+U64 i3_ctr11_medialayout(wasmModuleInstance *i) {
+    if (!graphics_active) return 0;
+    LightLock_Lock(&ui_lock);
+    U64 result=((U64)ui_drawn_revision << 32) | ui_media_mask;
+    LightLock_Unlock(&ui_lock);
+    return result;
 }
 U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
     if (len<2 || len>513) return -1;
@@ -446,7 +500,11 @@ U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
     LightLock_Unlock(&ui_lock);
     return (U32)n;
 }
-int link_mode(void) {
+static bool should_relink;
+void i3_ctr6_relink(wasmModuleInstance *i) { should_relink = true; }
+
+static int link_session(void) {
+    should_relink = false;
     cancelled = false;
     workspace = false; graphics_active = false; pending_keys = 0; ui_thread=NULL; exit_code = 1;
     instantiated = false;
@@ -483,6 +541,7 @@ int link_mode(void) {
     if (ui_thread) {
         LightLock_Lock(&ui_lock); ui_stop=true; LightLock_Unlock(&ui_lock);
         threadJoin(ui_thread,UINT64_MAX); threadFree(ui_thread); ui_thread=NULL;
+        free(ui_viewer_pixels); ui_viewer_pixels=NULL;
         graphics_active=false;
     }
     link_shutdown_tls();
@@ -522,4 +581,10 @@ int link_mode(void) {
     }
     gfxExit();
     return 0;
+}
+
+int link_mode(void) {
+    int result;
+    do { result = link_session(); } while (should_relink && aptMainLoop());
+    return result;
 }

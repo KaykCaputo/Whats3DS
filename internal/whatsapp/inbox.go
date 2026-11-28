@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -62,23 +64,38 @@ func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message,
 		return nil
 	}
 	j := e.Info.Chat.ToNonAD().String()
-	sender := e.Info.PushName
-	if sender == "" {
-		sender = e.Info.Sender.User
-	}
+
 	if !e.Info.IsFromMe && !e.Info.IsGroup {
 		if err := s.Name(ctx, q, j, e.Info.PushName, 2); err != nil {
 			return err
 		}
 	}
-	if err := s.Save(ctx, q, inbox.Message{JID: j, ID: e.Info.ID, Sender: sender, Body: body(e.Message), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}, live); err != nil {
+	if err := s.Save(ctx, q, inboxMessage(j, e), live); err != nil {
 		return err
 	}
 	return captureMedia(ctx, s, q, e)
 }
 
+func inboxMessage(jid string, e *events.Message) inbox.Message {
+	sender := e.Info.PushName
+	if sender == "" {
+		sender = e.Info.Sender.User
+	}
+	return inbox.Message{JID: jid, ID: e.Info.ID, Sender: sender, Body: messageBody(e), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}
+}
+
+func messageBody(e *events.Message) string {
+	if isViewOnce(e) {
+		if e.Message.GetImageMessage() != nil {
+			return ViewOncePhoto
+		}
+		return "[View-once media]"
+	}
+	return body(e.Message)
+}
+
 // AttachInbox registers before connection so early history and messages are not lost.
-func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report func(error)) uint32 {
+func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error)) uint32 {
 	return c.AddEventHandler(func(event any) {
 		if ctx.Err() != nil || c.Store.ID == nil {
 			return
@@ -87,6 +104,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report fu
 		var err error
 		switch e := event.(type) {
 		case *events.Message:
+			once.Remember(e)
 			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
 		case *events.HistorySync:
 			if e.Data == nil {
@@ -122,7 +140,104 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report fu
 				if err != nil {
 					break
 				}
-				runtime.Gosched()
+				time.Sleep(time.Millisecond)
+			}
+			if err != nil {
+				break
+			}
+			for _, conv := range e.Data.GetConversations() {
+				jid, parseErr := types.ParseJID(conv.GetID())
+				if parseErr != nil || !supported(jid) {
+					continue
+				}
+				n, rank := conv.GetName(), 2
+				if jid.Server == types.GroupServer && n != "" {
+					rank = 4
+				}
+				if n == "" {
+					n = conv.GetDisplayName()
+				}
+				if n == "" {
+					n = conv.GetUsername()
+				}
+				// Name, pin, and the first messages share a transaction. Resolve
+				// the conversation once per batch in case an alias arrived.
+				messages := conv.GetMessages()
+				for start := 0; start == 0 || start < len(messages); start += 24 {
+					end := min(start+24, len(messages))
+					err = transaction(ctx, db, func(tx *sql.Tx) error {
+						thread, err := inbox.Canonical(ctx, tx, jid.ToNonAD().String())
+						if err != nil {
+							return err
+						}
+						if err = s.Name(ctx, tx, thread, n, rank); err != nil {
+							return err
+						}
+						if start == 0 && conv.Pinned != nil {
+							if err = s.SaveHistoryPin(ctx, tx, thread, conv.GetPinned()); err != nil {
+								return err
+							}
+						}
+						latest := int64(conv.GetLastMsgTimestamp())
+						if latest == 0 && len(messages) > 0 {
+							latest = int64(conv.GetConversationTimestamp())
+						}
+						var pushName string
+						for _, hm := range messages[start:end] {
+							if hm.GetMessage() == nil {
+								continue
+							}
+							event, err := c.ParseWebMessage(jid, hm.GetMessage())
+							if err != nil {
+								continue
+							}
+							if !event.Info.IsFromMe && !event.Info.IsGroup && event.Info.PushName != "" {
+								pushName = event.Info.PushName
+							}
+							message := inboxMessage(thread, event)
+							inserted, err := s.InsertMessage(ctx, tx, message)
+							if err != nil {
+								return err
+							}
+							if inserted {
+								latest = max(latest, message.Stamp)
+							}
+							if message.Outgoing && hm.GetMessage().Status != nil {
+								var state inbox.ReceiptState
+								switch hm.GetMessage().GetStatus() {
+								case waWeb.WebMessageInfo_DELIVERY_ACK:
+									state = inbox.ReceiptDelivered
+								case waWeb.WebMessageInfo_READ, waWeb.WebMessageInfo_PLAYED:
+									state = inbox.ReceiptRead
+								}
+								if state != 0 {
+									if err = s.SaveReceipt(ctx, tx, thread, message.ID, state); err != nil {
+										return err
+									}
+								}
+							}
+							if err := captureMedia(ctx, s, tx, event); err != nil {
+								return err
+							}
+						}
+						if pushName != "" && rank < 4 {
+							if err := s.Name(ctx, tx, thread, pushName, 2); err != nil {
+								return err
+							}
+						}
+						if latest > 0 {
+							return s.UpdateChat(ctx, tx, thread, latest, 0)
+						}
+						return nil
+					})
+					if err != nil {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if err != nil {
+					break
+				}
 			}
 			if err != nil {
 				break
@@ -144,63 +259,52 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, report fu
 				if err != nil {
 					break
 				}
-				runtime.Gosched()
+				time.Sleep(time.Millisecond)
 			}
 			if err != nil {
 				break
 			}
-			for _, conv := range e.Data.GetConversations() {
-				jid, parseErr := types.ParseJID(conv.GetID())
-				if parseErr != nil || !supported(jid) {
-					continue
-				}
-				n, rank := conv.GetName(), 2
-				if jid.Server == types.GroupServer && n != "" {
-					rank = 4
-				}
-				if n == "" {
-					n = conv.GetDisplayName()
-				}
-				if n == "" {
-					n = conv.GetUsername()
-				}
-				if err = s.Name(ctx, db, jid.ToNonAD().String(), n, rank); err != nil {
-					break
-				}
-				if conv.Pinned != nil {
-					if err = s.HistoryPin(ctx, jid.ToNonAD().String(), conv.GetPinned()); err != nil {
-						break
-					}
-				}
-				// Release the single SQLite connection between small batches so
-				// UI reads, protocol writes and outgoing messages can proceed.
-				messages := conv.GetMessages()
-				for start := 0; start < len(messages); start += 24 {
-					end := min(start+24, len(messages))
-					err = transaction(ctx, db, func(tx *sql.Tx) error {
-						for _, hm := range messages[start:end] {
-							if hm.GetMessage() == nil {
-								continue
-							}
-							msg, parseErr := c.ParseWebMessage(jid, hm.GetMessage())
-							if parseErr == nil {
-								if err := save(ctx, s, tx, msg, false); err != nil {
-									return err
-								}
-							}
-						}
-						return nil
-					})
-					if err != nil {
-						break
-					}
-					runtime.Gosched()
-				}
-				if err != nil {
-					break
-				}
-			}
 
+		case *events.Pin:
+			if supported(e.JID) && e.Action != nil {
+				err = s.ApplyPin(ctx, e.JID.ToNonAD().String(), e.Action.GetPinned(), e.Timestamp.Unix())
+			}
+		case *events.Receipt:
+			if e.IsFromMe && (e.Type == types.ReceiptTypePlayed || e.Type == types.ReceiptTypePlayedSelf) {
+				for _, id := range e.MessageIDs {
+					once.Forget(id)
+					if _, err = s.MarkOnceOpened(ctx, id); err != nil {
+						break
+					}
+				}
+				break
+			}
+			if e.IsFromMe || !supported(e.Chat) || e.IsGroup {
+				break
+			}
+			var state inbox.ReceiptState
+			switch e.Type {
+			case types.ReceiptTypeDelivered:
+				state = inbox.ReceiptDelivered
+			case types.ReceiptTypeRead, types.ReceiptTypePlayed:
+				state = inbox.ReceiptRead
+			default:
+				break
+			}
+			if state != 0 {
+				err = transaction(ctx, db, func(tx *sql.Tx) error {
+					chat, err := inbox.Canonical(ctx, tx, e.Chat.ToNonAD().String())
+					if err != nil {
+						return err
+					}
+					for _, id := range e.MessageIDs {
+						if err := s.SaveReceipt(ctx, tx, chat, id, state); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
 		case *events.PushName:
 			if supported(e.JID) {
 				err = s.Name(ctx, db, e.JID.ToNonAD().String(), e.NewPushName, 2)

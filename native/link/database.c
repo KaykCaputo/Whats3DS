@@ -38,10 +38,13 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
     int rc = sqlite3_open_v2("/3ds/whats3ds/session/device.sqlite", &db,
                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
                              "unix-dotfile");
+    // Keep the SD lock and reuse the rollback journal between transactions.
+    // This database has one owner, and FULL sync preserves crash recovery.
     if (rc == SQLITE_OK)
-        rc =
-            sqlite3_exec(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
-                         NULL, NULL, NULL);
+        rc = sqlite3_exec(db,
+                          "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
+                          "PRAGMA locking_mode=EXCLUSIVE;",
+                          NULL, NULL, NULL);
     if (rc != SQLITE_OK) {
         sqlite3_close(db);
         db = NULL;
@@ -138,6 +141,9 @@ U32 i3_ctr8_colbytes(wasmModuleInstance *i, U32 id, U32 col, U32 kind, U32 ptr,
     return n;
 }
 U32 i3_ctr7_changes(wasmModuleInstance *i) { return sqlite3_changes(db); }
+U64 i3_ctr12_totalchanges(wasmModuleInstance *i) {
+    return sqlite3_total_changes64(db);
+}
 U64 i3_ctr6_lastid(wasmModuleInstance *i) {
     return sqlite3_last_insert_rowid(db);
 }

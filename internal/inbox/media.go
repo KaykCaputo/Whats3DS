@@ -43,10 +43,14 @@ func (s Store) FinishMedia(ctx context.Context, key MediaKey, preview []byte, ch
 	_, err = s.DB.ExecContext(ctx, `UPDATE ui_media SET preview=?,checked=? WHERE account=? AND jid=? AND id=?`, preview, checked, s.Account, j, key.ID)
 	return err
 }
-func (s Store) MediaPreview(ctx context.Context, key MediaKey) (preview []byte, available bool, checked int64, err error) {
-	err = s.DB.QueryRowContext(ctx, `SELECT preview,1,checked FROM ui_media WHERE account=? AND jid=? AND id=?`, s.Account, key.JID, key.ID).Scan(&preview, &available, &checked)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return
+func (s Store) RetryMedia(ctx context.Context, jid string) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE ui_media SET checked=0 WHERE account=? AND jid=? AND preview IS NULL AND checked<>0`, s.Account, jid)
+	return err
+}
+
+func (s Store) CachedPreview(ctx context.Context, key MediaKey) ([]byte, error) {
+	var preview []byte
+	err := s.DB.QueryRowContext(ctx, `SELECT preview FROM ui_media WHERE account=? AND jid=? AND id=?`,
+		s.Account, key.JID, key.ID).Scan(&preview)
+	return preview, err
 }

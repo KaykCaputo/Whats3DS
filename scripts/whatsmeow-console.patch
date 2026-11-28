@@ -1,0 +1,940 @@
+--- a/socket/framesocket.go
++++ b/socket/framesocket.go
+@@ -109,7 +109,7 @@
+ 		fs.cancel()
+ 		return fmt.Errorf("%w: %w", ErrDialFailed, err)
+ 	}
+-	conn.SetReadLimit(FrameMaxSize)
++	conn.SetReadLimit(consoleFrameLimit + FrameLengthSize)
+ 
+ 	fs.conn.Store(conn)
+ 
+@@ -165,7 +165,10 @@
+ 	}
+ }
+ 
+-func (fs *FrameSocket) processData(msg []byte) {
++// Bound both WebSocket messages and individual WhatsApp frames for the 3DS.
++const consoleFrameLimit = 2 << 20
++
++func (fs *FrameSocket) processData(msg []byte) error {
+ 	for len(msg) > 0 {
+ 		// This probably doesn't happen a lot (if at all), so the code is unoptimized
+ 		if fs.partialHeader != nil {
+@@ -175,6 +178,9 @@
+ 		if fs.incoming == nil {
+ 			if len(msg) >= FrameLengthSize {
+ 				length := (int(msg[0]) << 16) + (int(msg[1]) << 8) + int(msg[2])
++				if length > consoleFrameLimit {
++					return fmt.Errorf("%w (received %d bytes, console limit %d)", ErrFrameTooLarge, length, consoleFrameLimit)
++				}
+ 				fs.incomingLength = length
+ 				msg = msg[FrameLengthSize:]
+ 				fs.receivedLength = len(msg)
+@@ -204,6 +210,7 @@
+ 			}
+ 		}
+ 	}
++	return nil
+ }
+ 
+ func (fs *FrameSocket) readPump(conn *websocket.Conn, ctx context.Context) {
+@@ -224,6 +231,11 @@
+ 			fs.log.Warnf("Got unexpected websocket message type %d", msgType)
+ 			continue
+ 		}
+-		fs.processData(data)
+-	}
+-}
++		if err = fs.processData(data); err != nil {
++			// Noise authenticates sequential frames. Reconnect instead of
++			// discarding encrypted bytes and continuing on this connection.
++			fs.log.Warnf("Closing oversized receive frame: %v", err)
++			return
++		}
++	}
++}
+--- a/message.go
++++ b/message.go
+@@ -732,11 +732,16 @@
+ 	for {
+ 		select {
+ 		case notif := <-cli.historySyncNotifications:
+-			blob, err := cli.DownloadHistorySync(ctx, notif, false)
++			if cli.ConsoleHistoryStarted != nil {
++				cli.ConsoleHistoryStarted()
++			}
++			err := cli.importConsoleHistory(ctx, notif)
++			if cli.ConsoleHistoryFinished != nil {
++				cli.ConsoleHistoryFinished(notif, err)
++			}
+ 			if err != nil {
+ 				cli.Log.Errorf("Failed to download history sync: %v", err)
+ 			} else {
+-				cli.dispatchEvent(&events.HistorySync{Data: blob, Notification: notif})
+ 				err = cli.DeleteMedia(ctx, MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle())
+ 				if err != nil {
+ 					cli.Log.Warnf("Failed to delete history sync media from server: %v", err)
+@@ -785,47 +790,78 @@
+ // You only need to call this manually if you set [Client.ManualHistorySyncDownload] to true.
+ // By default, whatsmeow will call this automatically and dispatch an [events.HistorySync] with the parsed data.
+ func (cli *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.HistorySyncNotification, synchronousStorage bool) (*waHistorySync.HistorySync, error) {
+-	var data []byte
+-	var err error
+-	if notif.InitialHistBootstrapInlinePayload != nil {
+-		data = notif.InitialHistBootstrapInlinePayload
+-	} else if data, err = cli.Download(ctx, notif); err != nil {
+-		return nil, fmt.Errorf("failed to download: %w", err)
++	rawData, err := cli.downloadConsoleHistory(ctx, notif)
++	if err != nil {
++		return nil, err
+ 	}
+ 	var historySync waHistorySync.HistorySync
+-	if reader, err := zlib.NewReader(bytes.NewReader(data)); err != nil {
++	if err := (proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 64}).Unmarshal(rawData, &historySync); err != nil {
++		return nil, fmt.Errorf("failed to unmarshal: %w", err)
++	}
++	cli.Log.Debugf("Received history sync (type %s, chunk %d, progress %d)", historySync.GetSyncType(), historySync.GetChunkOrder(), historySync.GetProgress())
++	if synchronousStorage {
++		cli.storeConsoleHistory(ctx, &historySync)
++	} else {
++		go cli.storeConsoleHistory(context.WithoutCancel(ctx), &historySync)
++	}
++	return &historySync, nil
++}
++
++func (cli *Client) downloadConsoleHistoryCompressed(ctx context.Context, notif *waE2E.HistorySyncNotification, compressedLimit int) ([]byte, error) {
++	data := notif.InitialHistBootstrapInlinePayload
++	if len(data) > compressedLimit || (data == nil && notif.GetFileLength() > uint64(compressedLimit)) {
++		return nil, fmt.Errorf("history sync exceeds console download limit")
++	}
++	if data == nil {
++		var err error
++		ctx = context.WithValue(ctx, historyDownloadLimitKey{}, compressedLimit+64)
++		data, err = cli.Download(ctx, notif)
++		if err != nil {
++			return nil, fmt.Errorf("failed to download: %w", err)
++		}
++	}
++	return data, nil
++}
++
++func (cli *Client) downloadConsoleHistory(ctx context.Context, notif *waE2E.HistorySyncNotification) ([]byte, error) {
++	const unpackedLimit = 2 << 20
++	data, err := cli.downloadConsoleHistoryCompressed(ctx, notif, 1<<20)
++	if err != nil {
++		return nil, err
++	}
++	reader, err := zlib.NewReader(bytes.NewReader(data))
++	if err != nil {
+ 		return nil, fmt.Errorf("failed to prepare to decompress: %w", err)
+-	} else if rawData, err := io.ReadAll(reader); err != nil {
++	}
++	rawData, err := io.ReadAll(io.LimitReader(reader, unpackedLimit+1))
++	reader.Close()
++	if err != nil {
+ 		return nil, fmt.Errorf("failed to decompress: %w", err)
+-	} else if err = proto.Unmarshal(rawData, &historySync); err != nil {
+-		return nil, fmt.Errorf("failed to unmarshal: %w", err)
+-	}
+-	cli.Log.Debugf("Received history sync (type %s, chunk %d, progress %d)", historySync.GetSyncType(), historySync.GetChunkOrder(), historySync.GetProgress())
+-	doStorage := func(ctx context.Context) {
+-		if err := cli.storeNCTSalt(ctx, historySync.GetNctSalt()); err != nil {
+-			cli.Log.Warnf("Failed to store NCT salt from history sync: %v", err)
+-		}
+-		if len(historySync.GetPhoneNumberToLidMappings()) > 0 {
+-			cli.storeHistoricalPNLIDMappings(ctx, historySync.GetPhoneNumberToLidMappings())
+-		}
+-		if historySync.GetSyncType() == waHistorySync.HistorySync_PUSH_NAME {
+-			cli.handleHistoricalPushNames(ctx, historySync.GetPushnames())
+-		} else if len(historySync.GetConversations()) > 0 {
+-			cli.storeHistoricalMessageSecrets(ctx, historySync.GetConversations())
+-		}
+-		if historySync.GlobalSettings != nil {
+-			cli.storeGlobalSettings(ctx, historySync.GlobalSettings)
+-		}
+-		if historySync.CompanionMetaNonce != nil {
+-			cli.storeCompanionMetaNonce(ctx, historySync.GetCompanionMetaNonce())
+-		}
+-	}
+-	if synchronousStorage {
+-		doStorage(ctx)
+-	} else {
+-		go doStorage(context.WithoutCancel(ctx))
+-	}
+-	return &historySync, nil
++	}
++	if len(rawData) > unpackedLimit {
++		return nil, fmt.Errorf("history sync exceeds console decompression limit")
++	}
++	return rawData, nil
++}
++
++func (cli *Client) storeConsoleHistory(ctx context.Context, historySync *waHistorySync.HistorySync) {
++	if err := cli.storeNCTSalt(ctx, historySync.GetNctSalt()); err != nil {
++		cli.Log.Warnf("Failed to store NCT salt from history sync: %v", err)
++	}
++	if len(historySync.GetPhoneNumberToLidMappings()) > 0 {
++		cli.storeHistoricalPNLIDMappings(ctx, historySync.GetPhoneNumberToLidMappings())
++	}
++	if historySync.GetSyncType() == waHistorySync.HistorySync_PUSH_NAME {
++		cli.handleHistoricalPushNames(ctx, historySync.GetPushnames())
++	} else if len(historySync.GetConversations()) > 0 {
++		cli.storeHistoricalMessageSecrets(ctx, historySync.GetConversations())
++	}
++	if historySync.GlobalSettings != nil {
++		cli.storeGlobalSettings(ctx, historySync.GlobalSettings)
++	}
++	if historySync.CompanionMetaNonce != nil {
++		cli.storeCompanionMetaNonce(ctx, historySync.GetCompanionMetaNonce())
++	}
+ }
+ 
+ func (cli *Client) handleAppStateSyncKeyShare(ctx context.Context, keys *waE2E.AppStateSyncKeyShare) {
+--- a/download.go
++++ b/download.go
+@@ -384,14 +384,25 @@
+ 	return resp, nil
+ }
+ 
++type historyDownloadLimitKey struct{}
++
+ func (cli *Client) downloadMedia(ctx context.Context, url string) ([]byte, error) {
+ 	resp, err := cli.doMediaDownloadRequest(ctx, url)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	data, err := io.ReadAll(resp.Body)
+-	_ = resp.Body.Close()
+-	return data, err
++	defer resp.Body.Close()
++	if limit, ok := ctx.Value(historyDownloadLimitKey{}).(int); ok {
++		if resp.ContentLength > int64(limit) {
++			return nil, fmt.Errorf("history sync exceeds console download limit")
++		}
++		data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
++		if len(data) > limit {
++			return nil, fmt.Errorf("history sync exceeds console download limit")
++		}
++		return data, err
++	}
++	return io.ReadAll(resp.Body)
+ }
+ 
+ const mediaHMACLength = 10
+--- a/binary/unpack.go
++++ b/binary/unpack.go
+@@ -19,13 +19,22 @@
+ // (without the first byte). There's currently no corresponding Pack function because Marshal
+ // already returns the data with a leading zero (i.e. not compressed).
+ func Unpack(data []byte) ([]byte, error) {
++	const unpackedLimit = 2 << 20
++	if len(data) == 0 {
++		return nil, fmt.Errorf("empty WhatsApp frame")
++	}
+ 	dataType, data := data[0], data[1:]
+-	if 2&dataType > 0 {
+-		if decompressor, err := zlib.NewReader(bytes.NewReader(data)); err != nil {
+-			return nil, fmt.Errorf("failed to create zlib reader: %w", err)
+-		} else if data, err = io.ReadAll(decompressor); err != nil {
+-			return nil, err
+-		}
++	if 2&dataType == 0 {
++		return data, nil
+ 	}
+-	return data, nil
++	reader, err := zlib.NewReader(bytes.NewReader(data))
++	if err != nil {
++		return nil, fmt.Errorf("failed to create zlib reader: %w", err)
++	}
++	defer reader.Close()
++	data, err = io.ReadAll(io.LimitReader(reader, unpackedLimit+1))
++	if len(data) > unpackedLimit {
++		return nil, fmt.Errorf("WhatsApp frame exceeds console decompression limit")
++	}
++	return data, err
+ }
+--- a/client.go
++++ b/client.go
+@@ -9,7 +9,6 @@
+ 
+ import (
+ 	"context"
+-	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+ 	"maps"
+@@ -62,6 +61,9 @@
+ 
+ // Client contains everything necessary to connect to and interact with the WhatsApp web API.
+ type Client struct {
++	consoleQueueBytes  atomic.Int64
++	consoleQueuedNodes sync.Map // *waBinary.Node -> int64
++
+ 	Store   *store.Device
+ 	Log     waLog.Logger
+ 	recvLog waLog.Logger
+@@ -110,6 +112,8 @@
+ 
+ 	historySyncNotifications        chan *waE2E.HistorySyncNotification
+ 	historySyncHandlerStarted       atomic.Bool
++	ConsoleHistoryStarted           func()
++	ConsoleHistoryFinished          func(*waE2E.HistorySyncNotification, error)
+ 	ManualHistorySyncDownload       bool
+ 	DisableManualHistorySyncReceipt bool
+ 
+@@ -250,7 +254,10 @@
+ 
+ // Size of buffer for the channel that all incoming XML nodes go through.
+ // In general it shouldn't go past a few buffered messages, but the channel is big to be safe.
+-const handlerQueueSize = 2048
++// A burst of offline messages can arrive much faster than the SD can
++// commit them. The console caps both node count and estimated retained bytes.
++const handlerQueueSize = 24
++const handlerQueueBytes = (4 << 20) + 1024
+ 
+ // NewClient initializes a new WhatsApp web client.
+ //
+@@ -890,24 +897,60 @@
+ 	cli.eventHandlersLock.Unlock()
+ }
+ 
+-func (cli *Client) makeFrameHandler(queue chan *waBinary.Node) func(ctx context.Context, data []byte) {
++func (cli *Client) makeFrameHandler(queue chan *waBinary.Node, onOverload ...func()) func(ctx context.Context, data []byte) {
+ 	return func(ctx context.Context, data []byte) {
+-		cli.handleFrame(ctx, data, queue)
+-	}
+-}
+-
+-func (cli *Client) handleFrame(ctx context.Context, data []byte, queue chan *waBinary.Node) {
++		if !cli.handleFrame(ctx, data, queue) && len(onOverload) != 0 {
++			onOverload[0]()
++		}
++	}
++}
++
++func (cli *Client) releaseConsoleNode(node *waBinary.Node) {
++	if size, ok := cli.consoleQueuedNodes.LoadAndDelete(node); ok {
++		cli.consoleQueueBytes.Add(-size.(int64))
++	}
++}
++
++func (cli *Client) queueConsoleNode(ctx context.Context, queue chan *waBinary.Node, node *waBinary.Node, size int64) bool {
++	// Wait briefly for local work. A long stall can mean the handler is
++	// waiting for an IQ response on this reader. Reconnect in that case so
++	// the server can replay nodes that were never acknowledged.
++	until := time.Now().Add(2 * time.Second)
++	for {
++		if ctx.Err() != nil {
++			return true
++		}
++		if cli.consoleQueueBytes.Add(size) <= handlerQueueBytes {
++			cli.consoleQueuedNodes.Store(node, size)
++			select {
++			case queue <- node:
++				if ctx.Err() != nil {
++					cli.releaseConsoleNode(node)
++				}
++				return true
++			default:
++				cli.releaseConsoleNode(node)
++			}
++		} else {
++			cli.consoleQueueBytes.Add(-size)
++		}
++		if time.Now().After(until) {
++			return false
++		}
++		time.Sleep(8 * time.Millisecond)
++	}
++}
++
++func (cli *Client) handleFrame(ctx context.Context, data []byte, queue chan *waBinary.Node) bool {
+ 	decompressed, err := waBinary.Unpack(data)
+ 	if err != nil {
+ 		cli.Log.Warnf("Failed to decompress frame: %v", err)
+-		cli.Log.Debugf("Errored frame hex: %s", hex.EncodeToString(data))
+-		return
++		return true
+ 	}
+ 	node, err := waBinary.Unmarshal(decompressed)
+ 	if err != nil {
+ 		cli.Log.Warnf("Failed to decode node in frame: %v", err)
+-		cli.Log.Debugf("Errored frame hex: %s", hex.EncodeToString(decompressed))
+-		return
++		return true
+ 	}
+ 	if !cli.isKeepAliveNode(node) {
+ 		cli.recvLog.Debugf("%s", node)
+@@ -920,21 +963,12 @@
+ 	} else if cli.receiveResponse(ctx, node) {
+ 		// handled
+ 	} else if _, ok := cli.nodeHandlers[node.Tag]; ok {
+-		select {
+-		case queue <- node:
+-		case <-ctx.Done():
+-		default:
+-			cli.Log.Warnf("Handler queue is full, message ordering is no longer guaranteed")
+-			go func() {
+-				select {
+-				case queue <- node:
+-				case <-ctx.Done():
+-				}
+-			}()
+-		}
++		size := int64(max(len(data), len(decompressed))) + int64(len(decompressed)) + 1024
++		return cli.queueConsoleNode(ctx, queue, node, size)
+ 	} else if node.Tag != "ack" {
+ 		cli.Log.Debugf("Didn't handle WhatsApp node %s", node.Tag)
+ 	}
++	return true
+ }
+ 
+ func (cli *Client) handlerQueueLoop(evtCtx, connCtx context.Context, queue chan *waBinary.Node, closeWait chan struct{}) {
+@@ -946,6 +980,7 @@
+ 		for {
+ 			select {
+ 			case node := <-queue:
++				cli.releaseConsoleNode(node)
+ 				// Make sure stream errors are handled even after disconnection so the appropriate auto-reconnect is done.
+ 				// Everything else
+ 				if node.Tag == "stream:error" {
+@@ -962,6 +997,7 @@
+ 	for {
+ 		select {
+ 		case node := <-queue:
++			cli.releaseConsoleNode(node)
+ 			if connCtx.Err() != nil {
+ 				if node.Tag == "stream:error" {
+ 					cli.Log.Debugf("Handling stream:error node in handler queue loop after context cancellation")
+--- a/handshake.go
++++ b/handshake.go
+@@ -127,7 +127,7 @@
+ 	}
+ 
+ 	queue := make(chan *waBinary.Node, handlerQueueSize)
+-	ns, err := nh.Finish(fs, cli.makeFrameHandler(queue), cli.onDisconnect)
++	ns, err := nh.Finish(fs, cli.makeFrameHandler(queue, func() { fs.Close(0) }), cli.onDisconnect)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to create noise socket: %w", err)
+ 	}
+--- /dev/null
++++ b/socket/console_guard_test.go
+@@ -0,0 +1,29 @@
++package socket
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"testing"
++	waLog "go.mau.fi/whatsmeow/util/log"
++)
++
++func TestConsoleReceiveLimit(t *testing.T) {
++	fs := NewFrameSocket(waLog.Noop, nil)
++	fs.cancelCtx = context.Background()
++	fs.Frames = make(chan []byte, 2)
++	if err := fs.processData([]byte{0x88, 0x02, 0x03, 0}); !errors.Is(err, ErrFrameTooLarge) {
++		t.Fatalf("oversized frame error = %v", err)
++	}
++	if fs.incoming != nil {
++		t.Fatal("oversized frame was allocated")
++	}
++	for _, part := range [][]byte{{0}, {0, 3, 'a'}, {'b', 'c', 0, 0, 1, 'd'}} {
++		if err := fs.processData(part); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if !bytes.Equal(<-fs.Frames, []byte("abc")) || !bytes.Equal(<-fs.Frames, []byte("d")) {
++		t.Fatal("valid split frames were corrupted")
++	}
++}
+--- /dev/null
++++ b/binary/console_guard_test.go
+@@ -0,0 +1,28 @@
++package binary
++
++import (
++	"bytes"
++	"compress/zlib"
++	"testing"
++)
++
++func TestBoundedConsoleInflation(t *testing.T) {
++	for _, n := range []int{16, (2 << 20) + 1} {
++		raw := bytes.Repeat([]byte("x"), n)
++		var data bytes.Buffer
++		data.WriteByte(2)
++		writer := zlib.NewWriter(&data)
++		writer.Write(raw)
++		writer.Close()
++		out, err := Unpack(data.Bytes())
++		if n == 16 && (err != nil || !bytes.Equal(out, raw)) {
++			t.Fatalf("valid frame rejected: %v", err)
++		}
++		if n > 16 && err == nil {
++			t.Fatal("oversized expansion accepted")
++		}
++	}
++	if _, err := Unpack(nil); err == nil {
++		t.Fatal("missing header accepted")
++	}
++}
+--- /dev/null
++++ b/console_history_guard_test.go
+@@ -0,0 +1,28 @@
++package whatsmeow
++
++import (
++	"bytes"
++	"compress/zlib"
++	"context"
++	"strings"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waE2E"
++)
++
++func TestConsoleHistoryLimits(t *testing.T) {
++	c := &Client{}
++	ctx := context.Background()
++	_, err := c.DownloadHistorySync(ctx, &waE2E.HistorySyncNotification{FileLength: new(uint64(2 << 20))}, false)
++	if err == nil || !strings.Contains(err.Error(), "download limit") {
++		t.Fatalf("oversized download error = %v", err)
++	}
++	var compressed bytes.Buffer
++	z := zlib.NewWriter(&compressed)
++	z.Write(make([]byte, (2<<20)+1))
++	z.Close()
++	_, err = c.DownloadHistorySync(ctx, &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: compressed.Bytes()}, false)
++	if err == nil || !strings.Contains(err.Error(), "decompression limit") {
++		t.Fatalf("oversized expansion error = %v", err)
++	}
++}
+--- /dev/null
++++ b/console_queue_guard_test.go
+@@ -0,0 +1,29 @@
++package whatsmeow
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	waBinary "go.mau.fi/whatsmeow/binary"
++)
++
++func TestConsoleBacklogBudget(t *testing.T) {
++	c := &Client{}
++	q := make(chan *waBinary.Node, 2)
++	if !c.queueConsoleNode(context.Background(), q, &waBinary.Node{}, handlerQueueBytes) {
++		t.Fatal("first node rejected")
++	}
++	if c.consoleQueueBytes.Load() != handlerQueueBytes {
++		t.Fatal("node size was not accounted")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancel()
++	if !c.queueConsoleNode(ctx, q, &waBinary.Node{}, 1024) || len(q) != 1 {
++		t.Fatal("full byte budget admitted additional work")
++	}
++	c.releaseConsoleNode(<-q)
++	if c.consoleQueueBytes.Load() != 0 {
++		t.Fatal("budget leaked after draining")
++	}
++}
+--- /dev/null
++++ b/console_history.go
+@@ -0,0 +1,272 @@
++package whatsmeow
++
++import (
++	"bufio"
++	"bytes"
++	"compress/zlib"
++	"context"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"slices"
++	"time"
++
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"go.mau.fi/whatsmeow/types/events"
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++)
++
++const consoleHistoryBatchBytes = 128 << 10
++const consoleHistoryBatchItems = 24
++
++func visitHistoryFields(data []byte, visit func(protowire.Number, protowire.Type, []byte, []byte) error) error {
++	for len(data) > 0 {
++		number, kind, tagLen := protowire.ConsumeTag(data)
++		if tagLen < 0 {
++			return protowire.ParseError(tagLen)
++		}
++		valueLen := protowire.ConsumeFieldValue(number, kind, data[tagLen:])
++		if valueLen < 0 {
++			return protowire.ParseError(valueLen)
++		}
++		end := tagLen + valueLen
++		if err := visit(number, kind, data[:end], data[tagLen:end]); err != nil {
++			return err
++		}
++		data = data[end:]
++	}
++	return nil
++}
++
++// The wire buffer is small compared with a fully expanded protobuf graph.
++// Decode only fields consumed by the inbox or the protocol store.
++func visitConsoleHistory(data []byte, accept func(*waHistorySync.HistorySync) error) error {
++	var header []byte
++	if err := visitHistoryFields(data, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
++		if number == 1 || number == 5 || number == 6 {
++			header = append(header, field...)
++			if len(header) > 1024 {
++				return fmt.Errorf("invalid history header")
++			}
++		}
++		return nil
++	}); err != nil {
++		return err
++	}
++	var buffer []byte
++	options := proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 64}
++	emit := func(batch []byte) error {
++		buffer = append(buffer[:0], header...)
++		buffer = append(buffer, batch...)
++		var history waHistorySync.HistorySync
++		if err := options.Unmarshal(buffer, &history); err != nil {
++			return err
++		}
++		return accept(&history)
++	}
++	var metadata []byte
++	var count int
++	err := visitHistoryFields(data, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
++		switch number {
++		case 7, 8, 15, 16, 19, 20: // push names, settings, aliases, nonce, salt, contacts
++		default:
++			return nil
++		}
++		if len(field) > consoleHistoryBatchBytes {
++			return nil
++		}
++		if count == consoleHistoryBatchItems || len(metadata)+len(field) > consoleHistoryBatchBytes {
++			if err := emit(metadata); err != nil {
++				return err
++			}
++			metadata, count = metadata[:0], 0
++		}
++		metadata = append(metadata, field...)
++		count++
++		return nil
++	})
++	if err != nil {
++		return err
++	}
++	if len(metadata) > 0 {
++		if err := emit(metadata); err != nil {
++			return err
++		}
++	}
++	var conversation []byte
++	var framed []byte
++	return visitHistoryFields(data, func(number protowire.Number, kind protowire.Type, _, value []byte) error {
++		if number != 2 || kind != protowire.BytesType {
++			return nil
++		}
++		raw, _ := protowire.ConsumeBytes(value)
++		var fields []byte
++		if err := visitHistoryFields(raw, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
++			switch number {
++			case 1, 5, 12, 13, 21, 22, 24, 28, 38, 43: // ID, timestamps, names, pin and privacy token
++				if len(fields)+len(field) <= 16<<10 {
++					fields = append(fields, field...)
++				}
++			}
++			return nil
++		}); err != nil {
++			return err
++		}
++		conversation = append(conversation[:0], fields...)
++		count = 0
++		flush := func() error {
++			framed = protowire.AppendTag(framed[:0], 2, protowire.BytesType)
++			framed = protowire.AppendBytes(framed, conversation)
++			return emit(framed)
++		}
++		if err := visitHistoryFields(raw, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
++			if number != 2 || len(fields)+len(field) > consoleHistoryBatchBytes {
++				return nil
++			}
++			if count == consoleHistoryBatchItems || len(conversation)+len(field) > consoleHistoryBatchBytes {
++				if err := flush(); err != nil {
++					return err
++				}
++				conversation, count = append(conversation[:0], fields...), 0
++			}
++			conversation = append(conversation, field...)
++			count++
++			return nil
++		}); err != nil {
++			return err
++		}
++		return flush()
++	})
++}
++
++func (cli *Client) importConsoleHistory(ctx context.Context, notif *waE2E.HistorySyncNotification) error {
++	packed, err := cli.downloadConsoleHistoryCompressed(ctx, notif, 3<<20)
++	if err != nil {
++		return err
++	}
++	return streamConsoleHistory(ctx, packed, waHistorySync.HistorySync_HistorySyncType(notif.GetSyncType()), func(chunk *waHistorySync.HistorySync) error {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		cli.storeConsoleHistory(ctx, chunk)
++		cli.dispatchEvent(&events.HistorySync{Data: chunk, Notification: notif})
++		time.Sleep(time.Millisecond)
++		return nil
++	})
++}
++
++// streamConsoleHistory keeps only one top-level record in memory. Large
++// conversation records are split by visitConsoleHistory before decoding.
++func streamConsoleHistory(ctx context.Context, packed []byte, kind waHistorySync.HistorySync_HistorySyncType, accept func(*waHistorySync.HistorySync) error) error {
++	const decompressedBudget = 32 << 20
++	const conversationBudget = 1 << 20
++	header := protowire.AppendTag(nil, 1, protowire.VarintType)
++	header = protowire.AppendVarint(header, uint64(kind))
++	// Install address and identity data before canonicalizing conversations.
++	for messages := 0; messages < 2; messages++ {
++		reader, err := zlib.NewReader(bytes.NewReader(packed))
++		if err != nil {
++			return err
++		}
++		read := func() error {
++			limit := &io.LimitedReader{R: reader, N: decompressedBudget + 1}
++			input := bufio.NewReaderSize(limit, 16<<10)
++			var record, batch, frame []byte
++			count := 0
++			flush := func() error {
++				if count == 0 {
++					return nil
++				}
++				err := visitConsoleHistory(batch, accept)
++				batch, count = batch[:0], 0
++				return err
++			}
++			for {
++				if err := ctx.Err(); err != nil {
++					return err
++				}
++				tag, err := binary.ReadUvarint(input)
++				if limit.N == 0 {
++					return fmt.Errorf("history stream exceeds console limit")
++				}
++				if err == io.EOF {
++					return flush()
++				}
++				if err != nil {
++					return err
++				}
++				number, wire := protowire.DecodeTag(tag)
++				switch wire {
++				case protowire.VarintType:
++					value, err := binary.ReadUvarint(input)
++					if err != nil {
++						return err
++					}
++					if number == 1 {
++						header = protowire.AppendVarint(protowire.AppendTag(header[:0], 1, wire), value)
++					}
++				case protowire.Fixed32Type, protowire.Fixed64Type:
++					size := int64(4)
++					if wire == protowire.Fixed64Type {
++						size = 8
++					}
++					if _, err := io.CopyN(io.Discard, input, size); err != nil {
++						return err
++					}
++				case protowire.BytesType:
++					size, err := binary.ReadUvarint(input)
++					if err != nil {
++						return err
++					}
++					if size > decompressedBudget {
++						return fmt.Errorf("history record exceeds console limit")
++					}
++					known := number == 7 || number == 8 || number == 15 || number == 16 || number == 19 || number == 20
++					keep := messages == 0 && known && size <= consoleHistoryBatchBytes ||
++						messages == 1 && number == 2 && size <= conversationBudget
++					if !keep {
++						if _, err := io.CopyN(io.Discard, input, int64(size)); err != nil {
++							return err
++						}
++						continue
++					}
++					record = protowire.AppendTag(record[:0], number, wire)
++					record = protowire.AppendVarint(record, size)
++					start := len(record)
++					record = slices.Grow(record, int(size))[:start+int(size)]
++					if _, err := io.ReadFull(input, record[start:]); err != nil {
++						return err
++					}
++					if messages == 1 {
++						frame = append(frame[:0], header...)
++						frame = append(frame, record...)
++						if err := visitConsoleHistory(frame, accept); err != nil {
++							return err
++						}
++						continue
++					}
++					if count == consoleHistoryBatchItems || len(batch)+len(record) > consoleHistoryBatchBytes {
++						if err := flush(); err != nil {
++							return err
++						}
++					}
++					if count == 0 {
++						batch = append(batch, header...)
++					}
++					batch = append(batch, record...)
++					count++
++				default:
++					return fmt.Errorf("unsupported history wire type %d", wire)
++				}
++			}
++		}
++		err = read()
++		reader.Close()
++		if err != nil {
++			return err
++		}
++	}
++	return nil
++}
+--- /dev/null
++++ b/console_stream_guard_test.go
+@@ -0,0 +1,51 @@
++package whatsmeow
++
++import (
++	"fmt"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestConsoleHistoryBatches(t *testing.T) {
++	h := &waHistorySync.HistorySync{
++		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
++		Conversations: []*waHistorySync.Conversation{
++			{ID: new("test@g.us"), Name: new("Test"), Pinned: new(uint32(24))},
++			{ID: new("empty@g.us")},
++		},
++	}
++	for i := 0; i < 101; i++ {
++		h.Conversations[0].Messages = append(h.Conversations[0].Messages, &waHistorySync.HistorySyncMsg{})
++		h.InlineContacts = append(h.InlineContacts, &waHistorySync.InlineContact{Username: new(fmt.Sprintf("Contact %d", i))})
++	}
++	raw, err := proto.Marshal(h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	messages, contacts, empty := 0, 0, 0
++	err = visitConsoleHistory(raw, func(chunk *waHistorySync.HistorySync) error {
++		if chunk.GetSyncType() != h.GetSyncType() || len(chunk.InlineContacts) > consoleHistoryBatchItems {
++			t.Fatal("metadata batch exceeded its bounds")
++		}
++		contacts += len(chunk.InlineContacts)
++		for _, conversation := range chunk.Conversations {
++			if conversation.GetID() == "empty@g.us" {
++				empty++
++				continue
++			}
++			if conversation.GetID() != "test@g.us" || conversation.GetName() != "Test" || conversation.GetPinned() != 24 {
++				t.Fatal("shared conversation metadata was lost")
++			}
++			if len(conversation.Messages) > consoleHistoryBatchItems {
++				t.Fatal("history messages exceeded the batch size")
++			}
++			messages += len(conversation.Messages)
++		}
++		return nil
++	})
++	if err != nil || contacts != 101 || messages != 101 || empty != 1 {
++		t.Fatalf("streamed contacts=%d messages=%d empty=%d, err=%v", contacts, messages, empty, err)
++	}
++}
+--- a/appstate.go
++++ b/appstate.go
+@@ -204,6 +204,9 @@
+ 		evt := cli.dispatchAppState(ctx, name, mutation, fullSync)
+ 		if eventsToDispatch != nil && evt != nil {
+ 			*eventsToDispatch = append(*eventsToDispatch, evt)
++		} else if event, ok := evt.(*events.Pin); ok {
++			// Keep pin provenance without replaying all contact events.
++			cli.dispatchEvent(event)
+ 		}
+ 	}
+ 	return nil
+--- /dev/null
++++ b/console_input_stream_test.go
+@@ -0,0 +1,50 @@
++package whatsmeow
++
++import (
++	"bytes"
++	"compress/zlib"
++	"context"
++	"fmt"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestConsoleHistoryInputStreamsBeyondOldLimit(t *testing.T) {
++	raw := protowire.AppendTag(nil, 1, protowire.VarintType)
++	raw = protowire.AppendVarint(raw, uint64(waHistorySync.HistorySync_RECENT))
++	for i := range 28 {
++		body, err := proto.Marshal(&waHistorySync.Conversation{ID: new(fmt.Sprintf("%d@g.us", i))})
++		if err != nil {
++			t.Fatal(err)
++		}
++		body = protowire.AppendTag(body, 63, protowire.BytesType)
++		body = protowire.AppendBytes(body, make([]byte, 80<<10))
++		raw = protowire.AppendTag(raw, 2, protowire.BytesType)
++		raw = protowire.AppendBytes(raw, body)
++	}
++	if len(raw) <= 2<<20 {
++		t.Fatal("fixture must exceed old decompressed limit")
++	}
++	var packed bytes.Buffer
++	writer := zlib.NewWriter(&packed)
++	if _, err := writer.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatal(err)
++	}
++	count := 0
++	err := streamConsoleHistory(context.Background(), packed.Bytes(), waHistorySync.HistorySync_RECENT, func(batch *waHistorySync.HistorySync) error {
++		if batch.GetSyncType() != waHistorySync.HistorySync_RECENT || len(batch.GetConversations()) != 1 {
++			t.Fatal("unexpected batch")
++		}
++		count++
++		return nil
++	})
++	if err != nil || count != 28 {
++		t.Fatalf("streamed %d conversations, error %v", count, err)
++	}
++}

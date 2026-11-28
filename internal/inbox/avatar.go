@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"image/color"
 	_ "image/jpeg"
 	_ "image/png"
 )
 
 const AvatarSide = 40
+const PreviewSide = 48
 
 func Thumbnail(data []byte) ([]byte, error) { return thumbnail(data, true) }
 func Preview(data []byte) ([]byte, error)   { return thumbnail(data, false) }
@@ -17,7 +19,11 @@ func thumbnail(data []byte, crop bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 640 || cfg.Height > 640 {
+	maxSide, maxPixels := 640, 640*640
+	if !crop {
+		maxSide, maxPixels = 1920, 2*1024*1024
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxSide || cfg.Height > maxSide || cfg.Width*cfg.Height > maxPixels {
 		return nil, errors.New("avatar dimensions exceed memory limit")
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -26,26 +32,21 @@ func thumbnail(data []byte, crop bool) ([]byte, error) {
 	}
 	b := img.Bounds()
 	if !crop {
-		rgb := make([]byte, AvatarSide*AvatarSide*3)
-		w, h := AvatarSide, AvatarSide
+		rgba := make([]byte, PreviewSide*PreviewSide*4)
+		w, h := PreviewSide, PreviewSide
 		if b.Dx() > b.Dy() {
-			h = max(1, AvatarSide*b.Dy()/b.Dx())
+			h = max(1, PreviewSide*b.Dy()/b.Dx())
 		} else {
-			w = max(1, AvatarSide*b.Dx()/b.Dy())
+			w = max(1, PreviewSide*b.Dx()/b.Dy())
 		}
 		for y := 0; y < h; y++ {
 			for x := 0; x < w; x++ {
-				r, g, bl, a := img.At(b.Min.X+x*b.Dx()/w, b.Min.Y+y*b.Dy()/h).RGBA()
-				// Composite transparent sticker pixels against a neutral dark backing.
-				const bg = 38 * 257
-				r += (65535 - a) * bg / 65535
-				g += (65535 - a) * bg / 65535
-				bl += (65535 - a) * bg / 65535
-				i := ((y+(AvatarSide-h)/2)*AvatarSide + x + (AvatarSide-w)/2) * 3
-				rgb[i], rgb[i+1], rgb[i+2] = byte(r>>8), byte(g>>8), byte(bl>>8)
+				c := color.NRGBAModel.Convert(img.At(b.Min.X+(2*x+1)*b.Dx()/(2*w), b.Min.Y+(2*y+1)*b.Dy()/(2*h))).(color.NRGBA)
+				i := ((y+(PreviewSide-h)/2)*PreviewSide + x + (PreviewSide-w)/2) * 4
+				rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = c.R, c.G, c.B, c.A
 			}
 		}
-		return rgb, nil
+		return rgba, nil
 	}
 	size := min(b.Dx(), b.Dy())
 	x0 := b.Min.X + (b.Dx()-size)/2

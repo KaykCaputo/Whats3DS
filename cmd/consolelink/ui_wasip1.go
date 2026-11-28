@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 
 	"whats3ds/internal/inbox"
 	"whats3ds/internal/whatsapp"
@@ -22,6 +23,9 @@ import (
 
 //go:wasmimport ctr render
 func render(top *byte, tn uint32, bottom *byte, bn uint32, avatar *byte, an uint32)
+
+//go:wasmimport ctr medialayout
+func mediaLayout() uint64
 
 //go:wasmimport ctr input
 func input() uint32
@@ -41,15 +45,39 @@ const (
 	refresh = 256
 )
 
-func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s inbox.Store, reports chan error) error {
+var bahiaTime = time.FixedZone("BRT", -3*60*60)
+
+func chatTime(stamp int64) string {
+	return time.Unix(stamp, 0).In(bahiaTime).Format("15:04")
+}
+
+func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s inbox.Store, once *whatsapp.OncePhotos, feed *historyFeed, reports chan error) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	jobs := make(chan string, 1)
-	mediaJobs := make(chan inbox.MediaKey, 1)
+	type mediaJob struct {
+		key inbox.MediaKey
+		ctx context.Context
+	}
+	mediaJobs := make(chan mediaJob, 1)
 	mediaDone := make(chan struct{}, 1)
-	syncNow := make(chan struct{}, 1)
+	viewerJobs := make(chan viewerRequest, 1)
+	viewerDone := make(chan viewerResult, 1)
+	var viewer photoViewer
+	var imageTarget inbox.MediaKey
+	type onceResult struct {
+		chat, id string
+		preview  []byte
+		err      error
+	}
+	onceJobs := make(chan [2]string, 1)
+	onceDone := make(chan onceResult, 1)
+	syncNow := make(chan bool, 1)
+	pinSyncDone := make(chan bool, 1)
+	historyRequests := make(chan string, 1)
+	historySent := make(chan historyRequest, 1)
 	repairNow := make(chan struct{}, 1)
-	repairDone := make(chan struct{}, 1)
+	repairDone := make(chan bool, 1)
 	done := make(chan struct{})
 	sendDone := make(chan struct{})
 	avatarDone := make(chan string, 1)
@@ -72,26 +100,68 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					}
 				}
 				select {
-				case repairDone <- struct{}{}:
+				case repairDone <- (err == nil):
 				default:
 				}
-			case <-syncNow:
-				work, stop := context.WithTimeout(ctx, 45*time.Second)
-				err := whatsapp.SyncContacts(work, c, s)
-				// Group names arrive through history/contact events; avoid a
-				// potentially huge GetJoinedGroups response on a constrained heap.
+			case manual := <-syncNow:
+				work, stop := context.WithTimeout(ctx, 25*time.Second)
+				pins, _ := s.PinsSynced(work)
+				contacts, _ := s.ContactsSynced(work)
+				var pinErr, contactErr error
+				if manual || !pins {
+					pinErr = c.FetchAppState(work, appstate.WAPatchRegularLow, true, false)
+					if pinErr == nil {
+						pinErr = s.MarkPinsSynced(work)
+					}
+				}
+				if manual || !contacts {
+					contactErr = c.FetchAppState(work, appstate.WAPatchCriticalUnblockLow, true, false)
+					if contactErr == nil {
+						contactErr = s.MarkContactsSynced(work)
+					}
+				}
+				err := errors.Join(pinErr, contactErr)
 				stop()
-				if err != nil {
+				pinSyncDone <- err == nil
+				if err != nil && manual {
 					select {
-					case reports <- err:
+					case reports <- errors.New("Could not refresh contacts or pins"):
 					default:
 					}
 				}
-			case key := <-mediaJobs:
-				work, stop := context.WithTimeout(ctx, 25*time.Second)
-				err := whatsapp.RefreshMedia(work, c, s, key)
+			case jid := <-historyRequests:
+				work, stop := context.WithTimeout(ctx, 15*time.Second)
+				result := requestHistory(work, c, s, jid)
 				stop()
-				if err != nil {
+				select {
+				case historySent <- result:
+				case <-ctx.Done():
+					return
+				}
+			case request := <-onceJobs:
+				work, stop := context.WithTimeout(ctx, 20*time.Second)
+				preview, err := once.Open(work, c, s, request[1])
+				stop()
+				select {
+				case onceDone <- onceResult{request[0], request[1], preview, err}:
+				case <-ctx.Done():
+					return
+				}
+			case request := <-viewerJobs:
+				work, stop := context.WithTimeout(request.ctx, 25*time.Second)
+				image, err := whatsapp.OpenPhoto(work, c, s, request.key)
+				stop()
+				select {
+				case viewerDone <- viewerResult{request.ctx, image, err}:
+				case <-ctx.Done():
+					clear(image.Pixels)
+					return
+				}
+			case job := <-mediaJobs:
+				work, stop := context.WithTimeout(job.ctx, 25*time.Second)
+				err := whatsapp.RefreshMedia(work, c, s, job.key)
+				stop()
+				if err != nil && !errors.Is(err, context.Canceled) {
 					select {
 					case reports <- fmt.Errorf("media preview: %w", err):
 					default:
@@ -139,23 +209,60 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 	}()
 
-	defer func() { cancel(); <-done; <-sendDone }()
+	recovery := make(chan error, 1)
+	go func() { recovery <- whatsapp.RecoverLocalHistory(ctx, s, c.Store.ID.ToNonAD()) }()
+	recovering := true
+	defer func() {
+		cancel()
+		<-done
+		viewer.close()
+		select {
+		case result := <-viewerDone:
+			clear(result.image.Pixels)
+		default:
+		}
+		<-sendDone
+		if recovering {
+			<-recovery
+		}
+	}()
 	var chats []inbox.Chat
-	var selected, status, draft, draftChat, sentDraft, sentChat string
+	var search, selected, status, draft, draftChat, sentDraft, sentChat string
 	var offset, older, filter int
 	var activeChat inbox.Chat
 	forceDraw := false
-	var nextDraw, backgroundAt, reconcileAt, nextPerf, lastInput time.Time
-	var repairPending bool
+	var nextRead, maintenanceAt, backgroundAt, reconcileAt, nextPerf, lastInput time.Time
+	var readVersion, chatVersion, reconciledVersion uint64
+	var chatOffset, chatFilter int
+	var chatSearch string
+	var haveChats, haveView, reconciled bool
+	viewDirty := true
+	var repairPending, pinSyncPending bool
+	pinsSynced, _ := s.PinsSynced(ctx)
+	contactsSynced, _ := s.ContactsSynced(ctx)
+	pinsSynced = pinsSynced && contactsSynced
+	var historyStatus string
+	var pinRetryAt time.Time
 	var maxView time.Duration
 	var views int
 	var lastLoop time.Time
 	var maxLoop time.Duration
 	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/heap/live:bytes"}, {Name: "/memory/classes/total:bytes"}}
 	var avatarPending, mediaPending bool
+	var pictureToLoad inbox.MediaKey
+	var cancelMedia context.CancelFunc
+	var visibleMask, layoutRevision, checkedRevision uint32
+	var layoutChat string
+	var layoutIDs [inbox.ViewMessages]string
 	avatarRetry := make(map[string]time.Time)
 	var lastPacket, lastPhotos []byte
+	photos := make([]byte, inbox.ViewPhotoSize)
 	pending := false
+	var unlinkResult chan error
+	var onceTarget, onceChat string
+	var oncePreview []byte
+	var onceUntil time.Time
+	var oncePending bool
 	composing := false
 	wasOnline := false
 	for ctx.Err() == nil {
@@ -185,34 +292,61 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			maxLoop = 0
 			views = 0
 		}
-		if c.Store.ID == nil || c.Store.Deleted {
+		if unlinkResult == nil && (c.Store.ID == nil || c.Store.Deleted) {
 			return errors.New("Device unlinked; restart to pair again")
 		}
 		online := c.IsConnected() && c.IsLoggedIn()
-		if online && !wasOnline {
-			backgroundAt = now.Add(30 * time.Second)
-			reconcileAt = backgroundAt
+		if online != wasOnline {
+			viewDirty = true
+			if online {
+				backgroundAt = now.Add(30 * time.Second)
+				reconcileAt = backgroundAt
+				maintenanceAt = backgroundAt
+				reconciled = false
+			}
 		}
 		wasOnline = online
 		select {
-		case <-repairDone:
+		case err := <-recovery:
+			recovering = false
+			if err != nil {
+				status = "Could not restore saved history"
+			}
+			viewDirty = true
+		default:
+		}
+		select {
+		case repaired := <-repairDone:
 			repairPending = false
+			reconciled = repaired
 			if selected != "" {
-				if canonical, err := inbox.Canonical(ctx, s.DB, selected); err == nil {
+				if canonical, err := inbox.Canonical(ctx, s.DB, selected); err == nil && selected != canonical {
 					selected = canonical
+					viewDirty = true
 				}
 			}
-			nextDraw = time.Time{}
+		case synced := <-pinSyncDone:
+			pinSyncPending = false
+			pinsSynced = pinsSynced || synced
+			pinRetryAt = now.Add(5 * time.Minute)
+			if status == "Refreshing contacts and pins..." {
+				status = ""
+			}
+			viewDirty = true
 		case <-mediaDone:
+			if cancelMedia != nil {
+				cancelMedia()
+				cancelMedia = nil
+			}
 			mediaPending = false
-			nextDraw = time.Time{}
+			viewDirty = true
 		case jid := <-avatarDone:
 			avatarPending = false
 			if len(avatarRetry) >= 128 {
 				clear(avatarRetry)
 			}
 			avatarRetry[jid] = now.Add(2 * time.Minute)
-			nextDraw = time.Time{}
+			viewDirty = true
 		default:
 		}
 		select {
@@ -221,7 +355,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			if !strings.HasPrefix(err.Error(), "profile photo:") && !strings.HasPrefix(err.Error(), "media preview:") {
 				status = err.Error()
 			}
-			nextDraw = time.Time{}
+			viewDirty = true
 		default:
 		}
 		select {
@@ -243,14 +377,94 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					draftChat = ""
 				}
 			}
-			nextDraw = time.Time{}
+			viewDirty = true
 		default:
+		}
+		if key&0x40000 != 0 && unlinkResult == nil {
+			unlinkResult = make(chan error, 1)
+			go func(result chan<- error) {
+				work, stop := context.WithTimeout(ctx, 30*time.Second)
+				defer stop()
+				result <- c.Logout(work)
+			}(unlinkResult)
+			status = "Unlinking device..."
+			viewDirty = true
+		}
+		select {
+		case err := <-unlinkResult:
+			unlinkResult = nil
+			if err == nil {
+				relink()
+				return nil
+			}
+			status = "Could not unlink. Try again while online."
+			viewDirty = true
+		default:
+		}
+		if key&0x80000 != 0 {
+			if viewer.ctx != nil {
+				viewer.close()
+			} else if oncePreview != nil {
+				clear(oncePreview)
+				oncePreview = nil
+			} else if onceTarget != "" && online && !oncePending {
+				onceJobs <- [2]string{selected, onceTarget}
+				oncePending = true
+			} else if imageTarget.ID != "" {
+				viewer.open(ctx, imageTarget)
+				if cancelMedia != nil {
+					cancelMedia()
+				}
+			}
+			viewDirty = true
+		}
+		if viewer.ctx != nil && !viewer.queued && !feed.importing.Load() {
+			select {
+			case viewerJobs <- viewerRequest{viewer.ctx, viewer.target}:
+				viewer.queued = true
+				viewer.status = "Loading photo..."
+				viewDirty = true
+			default:
+			}
+		}
+		select {
+		case result := <-viewerDone:
+			viewer.receive(result)
+			viewDirty = true
+		default:
+		}
+		select {
+		case result := <-onceDone:
+			oncePending = false
+			if result.err == nil && selected == result.chat {
+				oncePreview, onceChat = result.preview, result.chat
+				onceUntil = now.Add(15 * time.Second)
+			} else {
+				clear(result.preview)
+				status = "View-once photo unavailable"
+			}
+			viewDirty = true
+		default:
+		}
+		if key&0x4000 != 0 {
+			composing = false
+			buf := make([]byte, 121)
+			n := compose(unsafe.SliceData(buf), uint32(len(buf)))
+			if n >= 0 && n < int32(len(buf)) {
+				search = strings.TrimSpace(string(buf[:n]))
+				offset = 0
+				filter = 0
+			}
+			viewDirty = true
+		}
+		if key&0x8000 != 0 {
+			composing = false
 		}
 		if key&0x20000 != 0 {
 			filter = int(key & 0xff)
 			offset = 0
 			key = 0
-			nextDraw = time.Time{}
+			viewDirty = true
 		}
 		if key&0x10000 != 0 {
 			row := int(key & 0xff)
@@ -260,7 +474,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				older = 0
 			}
 			key = 0
-			nextDraw = time.Time{}
+			viewDirty = true
 		}
 		// Touch scroll moves a single row; L/R jumps a page. The D-pad
 		// is reserved exclusively for the active conversation's history.
@@ -289,18 +503,25 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			older = max(0, older-inbox.ViewMessages)
 		}
 		if key&refresh != 0 {
-			select {
-			case syncNow <- struct{}{}:
-			default:
+			if online && !pinSyncPending {
+				syncNow <- true
+				pinSyncPending = true
 			}
 			clear(avatarRetry)
 			if err := s.RetryMissingAvatars(ctx); err != nil {
 				status = "Photo refresh failed"
 			}
 			reconcileAt = time.Time{}
-			status = "Refreshing contacts"
+			if pinSyncPending {
+				status = "Refreshing contacts and pins..."
+			}
+			if selected != "" {
+				if err := s.RetryMedia(ctx, selected); err != nil {
+					status = "Photo refresh failed"
+				}
+			}
 		}
-		if key&512 != 0 && selected != "" {
+		if key&512 != 0 {
 			composing = true
 		}
 		if key&send != 0 || (key&1024 != 0 && composing) {
@@ -326,23 +547,68 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		// The list query reads protocol contact names directly. Do not copy
 		// the entire address book every five minutes. X still requests a refresh.
-		idle := online && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
-		if idle && !repairPending && !avatarPending && !mediaPending && now.After(reconcileAt) {
+		if oncePreview != nil && (onceChat != selected || now.After(onceUntil)) {
+			clear(oncePreview)
+			oncePreview = nil
+			viewDirty = true
+		}
+		idle := online && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
+		// All protocol and inbox writes use the same SQLite connection. Its
+		// change counter avoids rebuilding an unchanged view or rescanning
+		// aliases while idle. Throttle refreshes during bursts of writes.
+		version := totalChanges()
+		if idle && !pinsSynced && !pinSyncPending && !repairPending && !avatarPending && !mediaPending && !now.Before(pinRetryAt) {
+			syncNow <- false
+			pinSyncPending = true
+		}
+		if idle && !pinSyncPending && !repairPending && !avatarPending && !mediaPending && now.After(reconcileAt) &&
+			(!reconciled || reconciledVersion != version) {
 			select {
 			case repairNow <- struct{}{}:
 				repairPending = true
+				reconciled, reconciledVersion = true, version
 				reconcileAt = now.Add(10 * time.Second)
 			default:
 			}
 		}
-		if !composing && (forceDraw || key != 0 || now.After(nextDraw)) {
+		if online && !composing && !pinSyncPending && !repairPending && !pending && now.Sub(lastInput) >= time.Second || key&0x100000 != 0 || feed.waiting {
+			allowed := online && viewer.ctx == nil && !recovering && !composing && !pinSyncPending && !repairPending && !pending && !mediaPending && !avatarPending && !oncePending && now.After(backgroundAt)
+			newStatus := feed.step(ctx, s, now, selected, allowed, key&0x100000 != 0, historyRequests, historySent)
+			if newStatus != historyStatus {
+				historyStatus = newStatus
+				viewDirty = true
+			}
+		}
+		if cancelMedia != nil && feed.importing.Load() {
+			cancelMedia()
+		}
+		if report := mediaLayout(); uint32(report>>32) == layoutRevision && checkedRevision != layoutRevision {
+			checkedRevision = layoutRevision
+			mask := uint32(report)
+			viewDirty = viewDirty || visibleMask != mask
+			visibleMask = mask
+			if cancelMedia != nil {
+				visible := false
+				for i, id := range layoutIDs {
+					visible = visible || (visibleMask&(1<<i) != 0 && id == pictureToLoad.ID)
+				}
+				if !visible {
+					cancelMedia()
+				}
+			}
+		}
+		maintenanceDue := idle && !repairPending && !avatarPending && !mediaPending && !now.Before(maintenanceAt)
+		dbChanged := readVersion != version && !now.Before(nextRead)
+		if !composing && (!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue) {
 			viewStarted := time.Now()
-			var err error
-			if !composing {
-				chats, err = s.Chats(ctx, offset, filter)
+			if !haveChats || chatVersion != version || chatOffset != offset || chatFilter != filter || chatSearch != search {
+				var err error
+				chats, err = s.Chats(ctx, offset, filter, search)
 				if err != nil {
 					return err
 				}
+				haveChats = true
+				chatVersion, chatOffset, chatFilter, chatSearch = version, offset, filter, search
 			}
 			if len(chats) == 0 && offset > 0 {
 				offset--
@@ -363,7 +629,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 
 			view := inbox.View{Selected: -1, Filter: filter, Online: online, Status: status}
-			photos := make([]byte, inbox.ViewPhotoSize)
+			clear(photos)
+			if view.Status == "" && recovering {
+				view.Status = "Restoring saved conversations..."
+			}
+			if view.Status == "" {
+				view.Status = historyStatus
+			}
 			if view.Status == "" {
 				if online {
 					view.Status = "Connected"
@@ -371,20 +643,21 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					view.Status = "Reconnecting..."
 				}
 			}
+			var avatarTarget string
+			var scopeIDs [inbox.ViewMessages]string
+			var pictureCandidate inbox.MediaKey
+			imageTarget = inbox.MediaKey{}
+			scopeChanged := layoutChat != selected
 			for row, ch := range chats {
 				stamp := ""
 				if ch.Stamp > 0 {
-					stamp = time.Unix(ch.Stamp, 0).Format("15:04")
+					stamp = chatTime(ch.Stamp)
 				}
 				view.Chats = append(view.Chats, inbox.ViewChat{Name: ch.Name, Preview: ch.Preview, Stamp: stamp, Unread: ch.Unread, Group: strings.HasSuffix(ch.JID, "@g.us"), Pinned: ch.Pinned})
 				if photo, checked, err := s.Avatar(ctx, ch.JID); err == nil {
 					inbox.PutViewAvatar(photos, row, photo)
-					if idle && !repairPending && !avatarPending && !mediaPending && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
-						select {
-						case jobs <- ch.JID:
-							avatarPending = true
-						default:
-						}
+					if avatarTarget == "" && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
+						avatarTarget = ch.JID
 					}
 				}
 			}
@@ -393,12 +666,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				ch := activeChat
 				view.ActiveName = ch.Name
 				view.ActiveGroup = strings.HasSuffix(selected, "@g.us")
-				if photo, _, err := s.Avatar(ctx, selected); err == nil {
+				if visible >= 0 {
+					stride := inbox.AvatarStride
+					copy(photos[inbox.ActiveAvatarOffset:], photos[visible*stride:(visible+1)*stride])
+				} else if photo, _, err := s.Avatar(ctx, selected); err == nil {
 					inbox.PutViewAvatar(photos, inbox.ViewRows+inbox.ViewMessages, photo)
 				}
 				// Keep the unread-filtered row visible while browsing it.
 				if visible >= 0 && ch.Unread > 0 && filter != 1 {
-					if err = s.Read(ctx, selected); err != nil {
+					if err := s.Read(ctx, selected); err != nil {
 						return err
 					}
 				}
@@ -410,32 +686,105 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					older = max(0, older-inbox.ViewMessages)
 					continue
 				}
-				for i := len(msgs) - 1; i >= 0; i-- {
-					m := msgs[i]
-					view.Messages = append(view.Messages, inbox.ViewMessage{Body: m.Body, Stamp: time.Unix(m.Stamp, 0).Format("15:04"), Mine: m.Outgoing})
-					if strings.HasPrefix(m.Body, "[Image]") || strings.HasPrefix(m.Body, "[Sticker]") {
-						mediaKey := inbox.MediaKey{JID: selected, ID: m.ID}
-						if preview, available, checked, err := s.MediaPreview(ctx, mediaKey); err == nil && available {
-							inbox.PutViewAvatar(photos, inbox.ViewRows+len(view.Messages)-1, preview)
-							if len(preview) == 0 && idle && !repairPending && !avatarPending && !mediaPending && now.Unix()-checked >= 3600 {
-								select {
-								case mediaJobs <- mediaKey:
-									mediaPending = true
-								default:
-								}
-							}
+				onceTarget = ""
+				if !oncePending && oncePreview == nil {
+					for _, m := range msgs {
+						if m.Body == whatsapp.ViewOncePhoto && once.Available(m.ID) {
+							onceTarget = m.ID
+							break
 						}
 					}
-
+				}
+				for i, message := range msgs {
+					scopeIDs[len(msgs)-1-i] = message.ID
+				}
+				scopeChanged = scopeChanged || scopeIDs != layoutIDs
+				if scopeChanged {
+					visibleMask = 0
+					if cancelMedia != nil {
+						cancelMedia()
+					}
+				}
+				slot := uint8(0)
+				for i := len(msgs) - 1; i >= 0; i-- {
+					m := msgs[i]
+					body := m.Body
+					if m.ID == onceTarget {
+						body = "View-once photo   (Y to open)"
+					}
+					index := len(view.Messages)
+					entry := inbox.ViewMessage{Body: body, Stamp: chatTime(m.Stamp), Mine: m.Outgoing, Receipt: m.Receipt}
+					if m.HasMedia {
+						entry.MediaKind = uint8(m.Media.Kind)
+					} else if strings.HasPrefix(m.Body, "[Image]") {
+						entry.MediaKind = 1
+					} else if strings.HasPrefix(m.Body, "[Sticker]") {
+						entry.MediaKind = 2
+					}
+					if visibleMask&(1<<index) != 0 && entry.MediaKind == 1 {
+						imageTarget = inbox.MediaKey{JID: selected, ID: m.ID}
+					}
+					if viewer.ctx == nil && oncePreview == nil && slot < inbox.ViewMediaSlots && visibleMask&(1<<index) != 0 && m.HasMedia {
+						mediaKey := inbox.MediaKey{JID: selected, ID: m.ID}
+						if m.HasPreview {
+							if preview, err := s.CachedPreview(ctx, mediaKey); err == nil && len(preview) > 0 {
+								inbox.PutViewMedia(photos, int(slot), preview)
+								slot++
+								entry.PreviewSlot = slot
+							}
+						} else if pictureCandidate.ID == "" && now.Unix()-m.Media.Checked >= 3600 {
+							pictureCandidate = mediaKey
+						}
+					}
+					view.Messages = append(view.Messages, entry)
 				}
 				if draftChat == selected {
 					view.Draft = draft
 				}
 			}
+			if pictureCandidate.ID != "" && online && !recovering && !pending && !pinSyncPending &&
+				!repairPending && !mediaPending && !avatarPending && !oncePending && !feed.importing.Load() {
+				var jobContext context.Context
+				jobContext, cancelMedia = context.WithCancel(ctx)
+				mediaJobs <- mediaJob{key: pictureCandidate, ctx: jobContext}
+				mediaPending = true
+				pictureToLoad = pictureCandidate
+			}
+			if idle && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
+				jobs <- avatarTarget
+				avatarPending = true
+			}
+			if oncePending {
+				view.Status = "Opening view-once photo..."
+			} else if onceTarget != "" && status == "" {
+				view.Status = "Y: Open view-once photo"
+			} else if imageTarget.ID != "" && status == "" {
+				view.Status = "Y: Open photo"
+			}
+			if viewer.ctx != nil {
+				view.ViewerOpen = true
+				view.Status = viewer.status
+			}
+			if oncePreview != nil {
+				if cancelMedia != nil {
+					cancelMedia()
+				}
+				clear(photos[inbox.ViewAvatarSize:inbox.ActiveAvatarOffset])
+				view.ViewOnceOpen = true
+				inbox.PutViewMedia(photos, 0, oncePreview)
+			}
+
 			packet := view.Encode()
-			if forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
-				render(unsafe.SliceData(packet), uint32(len(packet)), nil, 0, unsafe.SliceData(photos), uint32(len(photos)))
-				lastPacket, lastPhotos = packet, photos
+			if scopeChanged || forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
+				layoutChat, layoutIDs = selected, scopeIDs
+				layoutRevision++
+				render(unsafe.SliceData(packet), uint32(len(packet)), nil, layoutRevision, unsafe.SliceData(photos), uint32(len(photos)))
+				if lastPhotos == nil {
+					lastPhotos = make([]byte, inbox.ViewPhotoSize)
+				}
+				lastPacket = packet
+				lastPhotos, photos = photos, lastPhotos
+				clear(photos)
 				forceDraw = false
 			}
 			elapsed := time.Since(viewStarted)
@@ -443,7 +792,11 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				maxView = elapsed
 			}
 			views++
-			nextDraw = time.Now().Add(2 * time.Second)
+			haveView, viewDirty, readVersion = true, false, version
+			nextRead = time.Now().Add(500 * time.Millisecond)
+			if idle && !repairPending {
+				maintenanceAt = now.Add(30 * time.Second)
+			}
 		}
 		time.Sleep(16 * time.Millisecond)
 	}

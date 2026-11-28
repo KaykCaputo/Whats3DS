@@ -9,10 +9,13 @@ import (
 // All fields have byte alignment; keep native/link/view.h in sync.
 const ViewRows = 3
 const ViewMessages = 6
+const ViewMediaSlots = 3
 const ViewText = 120
 const AvatarStride = 1 + AvatarSide*AvatarSide*3
 const ViewAvatarSize = ViewRows * AvatarStride
-const ViewPhotoSize = (ViewRows + ViewMessages + 1) * AvatarStride
+const MediaStride = 1 + PreviewSide*PreviewSide*4
+const ActiveAvatarOffset = ViewAvatarSize + ViewMediaSlots*MediaStride
+const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
 const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+6+1) + 3*121 + 1
 
 type ViewChat struct {
@@ -23,6 +26,9 @@ type ViewChat struct {
 type ViewMessage struct {
 	Body, Stamp string
 	Mine        bool
+	Receipt     ReceiptState
+	MediaKind   uint8
+	PreviewSlot uint8 // one-based, zero when no preview is loaded
 }
 type View struct {
 	Chats            []ViewChat
@@ -32,6 +38,8 @@ type View struct {
 	Status, Draft    string
 	ActiveName       string
 	ActiveGroup      bool
+	ViewOnceOpen     bool
+	ViewerOpen       bool
 }
 
 func (v View) Encode() []byte {
@@ -80,7 +88,11 @@ func (v View) Encode() []byte {
 		put(m.Body, 121)
 		put(m.Stamp, 6)
 		if m.Mine {
-			b[at] = 1
+			b[at] = 1 | byte(m.Receipt)<<1
+		}
+		b[at] |= (m.MediaKind & 3) << 3
+		if m.PreviewSlot <= ViewMediaSlots {
+			b[at] |= m.PreviewSlot << 5
 		}
 		at++
 	}
@@ -90,16 +102,25 @@ func (v View) Encode() []byte {
 	if v.ActiveGroup {
 		b[at] = 1
 	}
+	if v.ViewOnceOpen {
+		b[at] |= 2
+	}
+	if v.ViewerOpen {
+		b[at] |= 4
+	}
 	return b
 }
 
 // PutViewAvatar writes a fixed-size slot. A missing photo is represented by a
 // zero presence byte, not by a black thumbnail.
 func PutViewAvatar(packet []byte, row int, rgb []byte) {
-	if (len(packet) != ViewAvatarSize && len(packet) != ViewPhotoSize) || row < 0 || row >= len(packet)/AvatarStride {
+	if (len(packet) != ViewAvatarSize && len(packet) != ViewPhotoSize) || row < 0 || (row >= ViewRows && (len(packet) != ViewPhotoSize || row != ViewRows+ViewMessages)) {
 		return
 	}
 	at := row * AvatarStride
+	if row == ViewRows+ViewMessages {
+		at = ActiveAvatarOffset
+	}
 	slot := packet[at : at+AvatarStride]
 	clear(slot)
 	if len(rgb) != AvatarStride-1 {
@@ -107,4 +128,21 @@ func PutViewAvatar(packet []byte, row int, rgb []byte) {
 	}
 	slot[0] = 1
 	copy(slot[1:], rgb)
+}
+
+// PutViewMedia distinguishes current RGBA previews from cached RGB thumbnails.
+func PutViewMedia(packet []byte, row int, preview []byte) {
+	if len(packet) != ViewPhotoSize || row < 0 || row >= ViewMediaSlots {
+		return
+	}
+	at := ViewAvatarSize + row*MediaStride
+	switch len(preview) {
+	case MediaStride - 1:
+		packet[at] = 2
+	case AvatarStride - 1:
+		packet[at] = 1
+	default:
+		return
+	}
+	copy(packet[at+1:at+MediaStride], preview)
 }
