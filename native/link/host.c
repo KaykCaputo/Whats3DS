@@ -162,7 +162,10 @@ static void ui_worker(void *unused) {
     LinkView view;
     uint8_t photos[VIEW_AVATAR_SIZE];
     uint32_t awaiting=0;
-    bool have_view=false;
+    bool have_view=false, drag=false;
+    int touch_x=0,touch_y=0,drag_y=0;
+    bool moved=false;
+    u64 repeat_at=0;
     while (true) {
         bool changed=false, stop, available;
         LightLock_Lock(&ui_lock);
@@ -178,8 +181,30 @@ static void ui_worker(void *unused) {
         hidScanInput();
         touchPosition touch={0};
         if (hidKeysHeld() & KEY_TOUCH) hidTouchRead(&touch);
+        uint32_t keys=hidKeysDown(), held=hidKeysHeld();
+        uint32_t gesture=0;
+        u64 now=osGetTime();
+        if ((keys & KEY_TOUCH) && link_ui_scrollable(touch.py)) {
+            drag=true; moved=false; touch_x=touch.px; touch_y=drag_y=touch.py;
+        }
+        if (drag) {
+            keys &= ~KEY_TOUCH;
+            if (held & KEY_TOUCH) {
+                int delta=(int)touch.py-drag_y;
+                if (have_view && available && !awaiting && (delta>=24 || delta<=-24)) {
+                    gesture=delta<0?4096:8192;
+                    drag_y=touch.py; moved=true;
+                }
+            } else {
+                if (!moved) { keys|=KEY_TOUCH; touch.px=touch_x; touch.py=touch_y; }
+                drag=false;
+            }
+        }
+        uint32_t directions=KEY_UP|KEY_DOWN|KEY_LEFT|KEY_RIGHT;
+        if (keys & directions) repeat_at=now+300;
+        else if ((held & directions) && now>=repeat_at) { keys|=held&directions; repeat_at=now+100; }
         if (have_view && available && !awaiting) {
-            uint32_t action=link_ui_input(hidKeysDown(),touch.px,touch.py);
+            uint32_t action=gesture?gesture:link_ui_input(keys,touch.px,touch.py);
             if (action) changed=true;
             if (action && action!=2048) {
                 LightLock_Lock(&ui_lock);

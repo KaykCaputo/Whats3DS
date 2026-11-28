@@ -222,7 +222,7 @@ static void lower_screen(void) {
             rounded(x, 36, 69, 23, 11, i == (int)filter ? tint : surface);
             label(x + (69 - (int)width(tabs[i])) / 2, 39, tabs[i], ink, .5f);
         }
-        label(239,39,"L/R Page",muted,.43f);
+        label(238,39,"Swipe",muted,.43f);
         C2D_DrawCircleSolid(292, bar + 24, 0, 18, tint);
         C2D_DrawTriangle(284, bar + 16, white, 302, bar + 24, white, 284,
                          bar + 32, white, 0);
@@ -374,6 +374,7 @@ void link_ui_close(void) {
     C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
+bool link_ui_scrollable(int y) { return !editing && y>=ROW_Y && y<BAR_Y; }
 uint32_t link_ui_input(uint32_t keys,int x,int y) {
     if (keys & KEY_START) return 32;
     if (editing) {

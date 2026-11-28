@@ -107,7 +107,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	defer func() { cancel(); <-done; <-sendDone }()
 	var chats []inbox.Chat
 	var selected, status, draft, draftChat, sentDraft, sentChat string
-	var idx, page, older, filter int
+	var idx, offset, older, filter int
+	forceDraw := false
 	var nextDraw, syncAt, backgroundAt, reconcileAt time.Time
 	var avatarPending bool
 	avatarRetry := make(map[string]time.Time)
@@ -118,6 +119,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	for ctx.Err() == nil {
 		key := input()
 		ack := key != 0 && key != 512
+		forceDraw = forceDraw || ack
 		if key&exit != 0 {
 			return nil
 		}
@@ -151,9 +153,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		select {
 		case err := <-sent:
 			pending = false
+			forceDraw = true
 			if errors.Is(err, whatsapp.ErrLocalAfterSend) {
 				status = "Sent; local save failed"
-				if draft == sentDraft && draftChat == sentChat && !composing {
+				if draft == sentDraft && draftChat == sentChat {
 					draft = ""
 					draftChat = ""
 				}
@@ -161,7 +164,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				status = "Send unconfirmed; check phone"
 			} else {
 				status = "Sent to WhatsApp"
-				if draft == sentDraft && draftChat == sentChat && !composing {
+				if draft == sentDraft && draftChat == sentChat {
 					draft = ""
 					draftChat = ""
 				}
@@ -171,7 +174,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if key&0x20000 != 0 {
 			filter = int(key & 0xff)
-			page, idx, older = 0, 0, 0
+			offset, idx, older = 0, 0, 0
 			selected = ""
 			key = 0
 			nextDraw = time.Time{}
@@ -186,33 +189,31 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			key = 0
 			nextDraw = time.Time{}
 		}
-		if key&prev != 0 && page > 0 {
-			page--
-			idx = 0
-			selected = ""
-			older = 0
+		// Touch scroll moves a single row; L/R jumps a page. The D-pad
+		// is reserved exclusively for the active conversation's history.
+		if key&prev != 0 {
+			offset = max(0, offset-inbox.ViewRows)
 		}
 		if key&next != 0 && len(chats) == inbox.ViewRows {
-			page++
-			idx = 0
-			selected = ""
-			older = 0
+			offset += inbox.ViewRows
 		}
-		if key&up != 0 && idx > 0 {
-			idx--
-			selected = chats[idx].JID
-			older = 0
+		if key&4096 != 0 && len(chats) == inbox.ViewRows {
+			offset++
 		}
-		if key&down != 0 && idx+1 < len(chats) {
-			idx++
-			selected = chats[idx].JID
-			older = 0
+		if key&8192 != 0 {
+			offset = max(0, offset-1)
+		}
+		if key&up != 0 {
+			older++
+		}
+		if key&down != 0 {
+			older = max(0, older-1)
 		}
 		if key&left != 0 {
-			older += 1
+			older += inbox.ViewMessages
 		}
-		if key&right != 0 && older > 0 {
-			older -= 1
+		if key&right != 0 {
+			older = max(0, older-inbox.ViewMessages)
 		}
 		if key&refresh != 0 {
 			select {
@@ -270,16 +271,16 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 			reconcileAt = now.Add(5 * time.Second)
 		}
-		if !composing && (ack || key != 0 || now.After(nextDraw)) {
+		if !composing && (forceDraw || key != 0 || now.After(nextDraw)) {
 			var err error
 			if !composing {
-				chats, err = s.Chats(ctx, page*inbox.ViewRows, filter)
+				chats, err = s.Chats(ctx, offset, filter)
 				if err != nil {
 					return err
 				}
 			}
-			if len(chats) == 0 && page > 0 {
-				page--
+			if len(chats) == 0 && offset > 0 {
+				offset--
 				selected = ""
 				continue
 			}
@@ -340,7 +341,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					return err
 				}
 				if len(msgs) == 0 && older > 0 {
-					older--
+					older = max(0, older-inbox.ViewMessages)
 					continue
 				}
 				for i := len(msgs) - 1; i >= 0; i-- {
@@ -352,9 +353,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			}
 			packet := view.Encode()
-			if ack || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
+			if forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
 				render(unsafe.SliceData(packet), uint32(len(packet)), nil, 0, unsafe.SliceData(photos), uint32(len(photos)))
 				lastPacket, lastPhotos = packet, photos
+				forceDraw = false
 			}
 			nextDraw = now.Add(time.Second)
 		}

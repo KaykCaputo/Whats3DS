@@ -16,5 +16,6 @@ bool link_ui_open(void);
 void link_ui_close(void);
 void link_ui_draw(const LinkView *view, const uint8_t *avatars);
 void link_ui_redraw(void);
+bool link_ui_scrollable(int y);
 uint32_t link_ui_input(uint32_t keys,int x,int y);
 size_t link_ui_draft(char *out,size_t size);
