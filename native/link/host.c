@@ -105,6 +105,10 @@ wasmMemory *link_memory(U32 pages) {
     trap(trapAllocationFailed);
     return NULL;
 }
+U32 i3_ctr9_membudget(wasmModuleInstance *i) {
+    (void)i;
+    return reserved_pages;
+}
 U32 link_grow(wasmMemory *m, U32 delta) {
     U32 old = m->pages;
     if (delta > m->maxPages - old) {
@@ -149,6 +153,9 @@ static LinkView ui_view;
 static uint8_t ui_photos[VIEW_PHOTO_SIZE];
 static uint32_t ui_action, ui_issued, ui_consumed, ui_snapshot_ack;
 static char ui_composed[121];
+static bool ui_exit_requested;
+static uint32_t ui_loops, ui_frames, ui_gpu_busy, ui_acks;
+static u64 ui_max_gap, ui_max_ack, ui_max_draw, ui_report_at, ui_wait_started;
 static void scan_input(void) {
     hidScanInput();
     u32 keys=hidKeysDown(); pending_keys |= keys;
@@ -161,29 +168,41 @@ static void ui_worker(void *unused) {
     if (!opened) return;
     LinkView view;
     static uint8_t photos[VIEW_PHOTO_SIZE];
-    uint32_t awaiting=0;
-    bool have_view=false, drag=false;
+    uint32_t awaiting=0, deferred=0;
+    bool have_view=false, drag=false, dirty=false, busy=false;
     int touch_x=0,touch_y=0,drag_y=0;
     bool moved=false;
-    u64 repeat_at=0;
+    u64 repeat_at=0, awaiting_at=0, last_loop=osGetTime();
     while (true) {
-        bool changed=false, stop, available;
+        bool stop, available;
+        u64 now=osGetTime(), gap=now-last_loop;
+        last_loop=now;
         LightLock_Lock(&ui_lock);
+        ++ui_loops;
+        if (gap>ui_max_gap) ui_max_gap=gap;
         stop=ui_stop; available=ui_action==0;
-        if (ui_snapshot) {
+        bool snapshot=ui_snapshot;
+        if (snapshot) {
             view=ui_view; memcpy(photos,ui_photos,sizeof photos);
-            ui_snapshot=false; changed=true; have_view=true;
-            if (awaiting == ui_snapshot_ack) awaiting=0;
+            ui_snapshot=false; have_view=true;
+            if (awaiting && awaiting == ui_snapshot_ack) {
+                u64 latency=now-awaiting_at;
+                if (latency>ui_max_ack) ui_max_ack=latency;
+                ++ui_acks; awaiting=0; ui_wait_started=0;
+            }
         }
         LightLock_Unlock(&ui_lock);
         if (stop) break;
-        if (changed) link_ui_draw(&view,photos);
+        if (snapshot) { link_ui_draw(&view,photos); dirty=true; }
         hidScanInput();
         touchPosition touch={0};
         if (hidKeysHeld() & KEY_TOUCH) hidTouchRead(&touch);
         uint32_t keys=hidKeysDown(), held=hidKeysHeld();
         uint32_t gesture=0;
-        u64 now=osGetTime();
+        if (keys & KEY_START) {
+            LightLock_Lock(&ui_lock); ui_exit_requested=true; LightLock_Unlock(&ui_lock);
+            keys &= ~KEY_START;
+        }
         if ((keys & KEY_TOUCH) && link_ui_scrollable(touch.py)) {
             drag=true; moved=false; touch_x=touch.px; touch_y=drag_y=touch.py;
         }
@@ -191,7 +210,7 @@ static void ui_worker(void *unused) {
             keys &= ~KEY_TOUCH;
             if (held & KEY_TOUCH) {
                 int delta=(int)touch.py-drag_y;
-                if (have_view && available && !awaiting && (delta>=24 || delta<=-24)) {
+                if (have_view && (delta>=24 || delta<=-24)) {
                     gesture=delta<0?4096:8192;
                     drag_y=touch.py; moved=true;
                 }
@@ -203,23 +222,51 @@ static void ui_worker(void *unused) {
         uint32_t directions=KEY_UP|KEY_DOWN|KEY_LEFT|KEY_RIGHT;
         if (keys & directions) repeat_at=now+300;
         else if ((held & directions) && now>=repeat_at) { keys|=held&directions; repeat_at=now+100; }
-        if (have_view && available && !awaiting) {
-            uint32_t action=gesture?gesture:link_ui_input(keys,touch.px,touch.py);
-            if (action) changed=true;
+        if (have_view) {
+            uint32_t action=0;
+            // The keyboard is local. Typing must not wait for Go to consume
+            // its open notification. A close/send is queued in order.
+            if (link_ui_editing() && !deferred) {
+                action=link_ui_input(keys,touch.px,touch.py);
+                if (action) dirty=true;
+                if (action==16 || action==1024) deferred=action;
+                action=0;
+            } else if (available && !awaiting) {
+                action=deferred;
+                deferred=0;
+                if (!action) action=gesture?gesture:link_ui_input(keys,touch.px,touch.py);
+            } else if (!deferred && !link_ui_editing()) {
+                // Coalesce at most one extra scroll intent. Never queue a
+                // row-index tap against a snapshot that is about to change.
+                if (gesture) deferred=gesture;
+                else if (keys & directions) deferred=(keys&KEY_UP)?1:(keys&KEY_DOWN)?2:(keys&KEY_LEFT)?4:8;
+            }
             if (action && action!=2048) {
                 LightLock_Lock(&ui_lock);
                 ui_action=action;
                 ++ui_issued;
                 if (action==16 || action==1024) link_ui_draft(ui_composed,sizeof ui_composed);
-                LightLock_Unlock(&ui_lock);
-                // Navigation must be acknowledged with the next snapshot before
-                // another action can refer to its row indices.
                 awaiting=(action!=512 && action!=32)?ui_issued:0;
+                ui_wait_started=awaiting?now:0;
+                LightLock_Unlock(&ui_lock);
+                awaiting_at=now;
+                dirty=true;
             }
         }
-        if (changed) link_ui_redraw();
-        // Render on changes, not continuously: leave CPU time to Go on core 0.
-        svcSleepThread(10000000ULL);
+        bool next_busy=awaiting && now-awaiting_at>=150;
+        if (next_busy!=busy) { busy=next_busy; link_ui_busy(busy); dirty=true; }
+        if (dirty) {
+            u64 started=osGetTime();
+            bool drawn=link_ui_redraw();
+            u64 elapsed=osGetTime()-started;
+            LightLock_Lock(&ui_lock);
+            if (drawn) ++ui_frames; else ++ui_gpu_busy;
+            if (elapsed>ui_max_draw) ui_max_draw=elapsed;
+            LightLock_Unlock(&ui_lock);
+            if (drawn) dirty=false;
+        }
+        // Keep input polling independent of snapshots and GPU queue status.
+        svcSleepThread(8000000ULL);
     }
     link_ui_close();
 }
@@ -328,9 +375,19 @@ U32 i3_ctr5_input(wasmModuleInstance *i) {
     if (!aptMainLoop()) return 32;
     if (graphics_active) {
         LightLock_Lock(&ui_lock);
-        U32 action=ui_action; ui_action=0;
+        U32 action=ui_exit_requested?32:ui_action; ui_action=0;
+        u64 now=osGetTime();
+        bool report=now>=ui_report_at;
+        uint32_t loops=ui_loops, frames=ui_frames, gpu_busy=ui_gpu_busy, acks=ui_acks;
+        u64 gap=ui_max_gap, ack=ui_max_ack, draw=ui_max_draw, waiting=ui_wait_started?now-ui_wait_started:0;
+        if (report) {
+            ui_report_at=now+5000;
+            ui_loops=ui_frames=ui_gpu_busy=ui_acks=0;
+            ui_max_gap=ui_max_ack=ui_max_draw=0;
+        }
         if (action) ui_consumed=ui_issued;
         LightLock_Unlock(&ui_lock);
+        if (report) link_diagnostic("Perf UI: loops=%u frames=%u gpu_busy=%u acks=%u max_gap_ms=%llu max_ack_ms=%llu max_draw_ms=%llu pending_ms=%llu\n",loops,frames,gpu_busy,acks,(unsigned long long)gap,(unsigned long long)ack,(unsigned long long)draw,(unsigned long long)waiting);
         return action;
     }
     scan_input();
@@ -350,7 +407,10 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
     if (!graphics_active) {
         workspace=true;
         LightLock_Init(&ui_lock);
-        ui_stop=ui_ready=ui_opened=ui_snapshot=false; ui_action=ui_issued=ui_consumed=ui_snapshot_ack=0; ui_composed[0]=0;
+        ui_stop=ui_ready=ui_opened=ui_snapshot=ui_exit_requested=false;
+        ui_action=ui_issued=ui_consumed=ui_snapshot_ack=0; ui_composed[0]=0;
+        ui_loops=ui_frames=ui_gpu_busy=ui_acks=0;
+        ui_max_gap=ui_max_ack=ui_max_draw=ui_wait_started=0; ui_report_at=osGetTime()+5000;
         // Same core as the guest, with slightly higher priority. No extra New
         // 3DS core or privileged scheduling is needed.
         s32 priority=0x30;

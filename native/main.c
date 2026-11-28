@@ -48,6 +48,9 @@ static const Tex3DS_SubTexture avatar_sub={.width=40,.height=40,.left=0,.top=1,.
 static bool live_post;
 static char composed[LIMIT+1];
 static C3D_RenderTarget *live_top, *live_bottom;
+static uint8_t pending_photos[VIEW_PHOTO_SIZE];
+static bool live_busy;
+static bool photos_pending;
 static int active;
 static bool editing, shift, symbols;
 static C2D_TextBuf textbuf, measurebuf;
@@ -84,7 +87,7 @@ static float mixed_text(const char *s,C2D_TextBuf buf,float x,float y,float size
         float start=x;
         while(*s) {
             size_t n;unsigned scalar=utf8_scalar(s,&n);
-            int id=emoji_index(scalar);
+            int id=scalar>=0x2600?emoji_index(scalar):-1;
             if(id>=0) {
                 if(used){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);used=0;}
                 if(draw)emoji_draw(id,x,y+1,size*1.75f);
@@ -111,13 +114,21 @@ static float width(const char *s) {
     return mixed_text(s,measurebuf,0,0,.5f,0,false);
 }
 
-// Trim a complete UTF-8 code point when fitting live contact/message text.
-static void trim_char(char *s) {
+// Fit a UTF-8 prefix without reparsing every progressively shorter string.
+static void fit_text(char *s, float max_width) {
     size_t n=strlen(s);
-    if (!n) return;
-    --n;
-    while (n && ((unsigned char)s[n]&0xc0)==0x80) --n;
-    s[n]=0;
+    if (!n || width(s)<=max_width) return;
+    size_t lo=0,hi=n;
+    while (lo<hi) {
+        size_t mid=(lo+hi+1)/2, end=mid;
+        while (end && ((unsigned char)s[end]&0xc0)==0x80) --end;
+        char saved=s[end]; s[end]=0;
+        bool fits=width(s)<=max_width;
+        s[end]=saved;
+        if (fits) lo=mid; else hi=mid-1;
+    }
+    while (lo && ((unsigned char)s[lo]&0xc0)==0x80) --lo;
+    s[lo]=0;
 }
 
 static size_t wrap_line(char *line, const char *s) {
@@ -179,7 +190,7 @@ static void top_screen(void) {
     box(0, 0, 400, 34, surface);
     avatar(active, 19, 17);
     char title[121]; snprintf(title,sizeof title,"%s",chat->name);
-    while (title[0] && width(title)*1.3f>345) trim_char(title);
+    fit_text(title,345/1.3f);
     label(41, 0, title, white, .65f);
     label(41, 17,
           ((live.active_group) ? "Group conversation" : "Private conversation"),
@@ -187,7 +198,7 @@ static void top_screen(void) {
     box(0, 222, 400, 18, surface);
     C2D_DrawCircleSolid(12, 231, 0, 3, muted);
     label(21, 223,
-          live.status,
+          (live_busy ? "Loading..." : live.status),
           muted, .46f);
     label(339, 223, "Whats3DS", muted, .46f);
     int bottom = 217;
@@ -283,7 +294,7 @@ static void lower_screen(void) {
             }
             avatar(id, 23, y + 21);
             char name[121]; snprintf(name,sizeof name,"%s",c->name);
-            while (name[0] && width(name)*1.22f>220) trim_char(name);
+            fit_text(name,220/1.22f);
             label(48, y + 1, name, ink, .61f);
             if ((live.chats[id].group & 2)) {
                 box(270,y+24,9,5,muted); box(273,y+20,3,13,muted);
@@ -296,10 +307,7 @@ static void lower_screen(void) {
                      c->draft[0] ? "Draft: " : "",
                      c->draft[0] ? c->draft :
                      live.chats[id].preview);
-            size_t length = strlen(preview);
-            while (length && width(preview) > 217) {
-                trim_char(preview); length=strlen(preview);
-            }
+            fit_text(preview,217);
             label(48, y + 21, preview, c->draft[0] ? accent : muted, .47f);
             if (c->unread) {
                 C2D_DrawCircleSolid(295, y + 32, 0, 9, accent);
@@ -401,7 +409,7 @@ bool link_ui_open(void) {
     background=C2D_Color32(15,31,43,255); surface=C2D_Color32(34,52,64,255);
     white=ink=C2D_Color32(237,245,244,255); muted=C2D_Color32(176,196,195,255);
     accent=C2D_Color32(114,215,120,255); tint=C2D_Color32(53,99,86,255);
-    ui_open=true; editing=false; live_post=false; composed[0]=0;
+    ui_open=true; editing=false; live_post=false; composed[0]=0; live_busy=false; photos_pending=false;
     memset(live_avatars,0,sizeof live_avatars);
     for (int i=0;i<VIEW_ROWS+1;i++) {
         avatar_ready[i]=C3D_TexInit(&avatar_tex[i],64,64,GPU_RGBA8);
@@ -464,7 +472,7 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
         (live.selected!=255 && live.selected>=live.count)) return;
     // Never let malformed guest strings escape their fixed field.
     live.status[120]=live.draft[120]=0;
-    while (live.status[0] && width(live.status)*.92f>310) trim_char(live.status);
+    fit_text(live.status,310/.92f);
     live.active_name[120]=0;
     active=CHAT_COUNT; filter=(enum Filter)live.filter;
     memset(chats,0,sizeof chats);
@@ -484,35 +492,43 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
             chat->history[i].mine=live.history[i].mine!=0;
         }
     }
-    // GPU may still be reading the previous frame. Synchronize only if an
-    // avatar actually changed, then update its small persistent texture.
-    bool synced=false;
+    if (photo) memcpy(pending_photos,photo,sizeof pending_photos);
+    else memset(pending_photos,0,sizeof pending_photos);
+    photos_pending=true;
+}
+void link_ui_busy(bool busy) { live_busy=busy; }
+bool link_ui_editing(void) { return editing; }
+// Called only after FrameBegin has acquired the previous GPU queue. No
+// waiting for VBlank or an in-flight transfer on the HID thread.
+static void link_ui_upload(void) {
+    if (!photos_pending) return;
+    const uint8_t *photo=pending_photos;
     for (int i=0;i<VIEW_ROWS+1;i++) {
         uint8_t *old=live_avatars+i*VIEW_AVATAR_STRIDE;
-        const uint8_t *next=photo?photo+(i==VIEW_ROWS?VIEW_ROWS+VIEW_MESSAGES:i)*VIEW_AVATAR_STRIDE:NULL;
-        if (!next) { memset(old,0,VIEW_AVATAR_STRIDE); continue; }
+        const uint8_t *next=photo+(i==VIEW_ROWS?VIEW_ROWS+VIEW_MESSAGES:i)*VIEW_AVATAR_STRIDE;
         if (!memcmp(old,next,VIEW_AVATAR_STRIDE)) continue;
         if (next[0] && avatar_ready[i]) {
-            if (!synced) { C3D_FrameSync(); synced=true; }
             upload_thumb(&avatar_tex[i],next+1,40,true);
         }
         memcpy(old,next,VIEW_AVATAR_STRIDE);
     }
     for (int i=0;i<VIEW_MESSAGES;i++) {
         uint8_t *old=live_media+i*VIEW_AVATAR_STRIDE;
-        const uint8_t *next=photo?photo+(VIEW_ROWS+i)*VIEW_AVATAR_STRIDE:NULL;
-        if(!next){memset(old,0,VIEW_AVATAR_STRIDE);continue;}
+        const uint8_t *next=photo+(VIEW_ROWS+i)*VIEW_AVATAR_STRIDE;
         if(!memcmp(old,next,VIEW_AVATAR_STRIDE))continue;
-        if(next[0]&&media_ready[i]){if(!synced){C3D_FrameSync();synced=true;}upload_thumb(&media_tex[i],next+1,40,false);}
+        if(next[0]&&media_ready[i]) upload_thumb(&media_tex[i],next+1,40,false);
         memcpy(old,next,VIEW_AVATAR_STRIDE);
     }
+    photos_pending=false;
 }
-void link_ui_redraw(void) {
-    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return;
+bool link_ui_redraw(void) {
+    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return false;
+    link_ui_upload();
     C2D_TextBufClear(textbuf);
     C2D_TargetClear(live_top,background); C2D_SceneBegin(live_top); top_screen();
     C2D_TargetClear(live_bottom,background); C2D_SceneBegin(live_bottom); lower_screen();
     C3D_FrameEnd(0);
+    return true;
 }
 
 int main(void) {
