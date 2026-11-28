@@ -85,7 +85,7 @@ func (s Store) Save(ctx context.Context, q Execer, m Message, live bool) error {
 }
 func (s Store) Chats(ctx context.Context, offset, filter int) ([]Chat, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.first_name,''),NULLIF(a.first_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),CASE WHEN c.rank>=3 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(c.name,''),''),c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE(pa.pinned,pp.pinned,h.pin>0,0) AS is_pinned FROM ui_chats c
-LEFT JOIN whatsmeow_lid_map l ON c.jid=l.pn||'@s.whatsapp.net'
+LEFT JOIN whatsmeow_lid_map l ON l.pn=substr(c.jid,1,instr(c.jid,'@')-1) AND c.jid LIKE '%@s.whatsapp.net'
 LEFT JOIN whatsmeow_contacts p ON p.our_jid=c.account AND p.their_jid=c.jid
 LEFT JOIN whatsmeow_contacts a ON a.our_jid=c.account AND a.their_jid=l.lid||'@lid'
 LEFT JOIN whatsmeow_chat_settings pp ON pp.our_jid=c.account AND pp.chat_jid=c.jid

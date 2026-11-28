@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"runtime/metrics"
 	"strings"
 	"time"
 	"unsafe"
@@ -46,6 +48,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	mediaJobs := make(chan inbox.MediaKey, 1)
 	mediaDone := make(chan struct{}, 1)
 	syncNow := make(chan struct{}, 1)
+	repairNow := make(chan struct{}, 1)
+	repairDone := make(chan struct{}, 1)
 	done := make(chan struct{})
 	sendDone := make(chan struct{})
 	avatarDone := make(chan string, 1)
@@ -57,6 +61,20 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			select {
 			case <-ctx.Done():
 				return
+			case <-repairNow:
+				work, stop := context.WithTimeout(ctx, 10*time.Second)
+				err := s.Reconcile(work)
+				stop()
+				if err != nil && ctx.Err() == nil {
+					select {
+					case reports <- fmt.Errorf("contact merge: %w", err):
+					default:
+					}
+				}
+				select {
+				case repairDone <- struct{}{}:
+				default:
+				}
 			case <-syncNow:
 				work, stop := context.WithTimeout(ctx, 45*time.Second)
 				err := whatsapp.SyncContacts(work, c, s)
@@ -127,7 +145,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var offset, older, filter int
 	var activeChat inbox.Chat
 	forceDraw := false
-	var nextDraw, syncAt, backgroundAt, reconcileAt time.Time
+	var nextDraw, backgroundAt, reconcileAt, nextPerf, lastInput time.Time
+	var repairPending bool
+	var maxView time.Duration
+	var views int
+	var lastLoop time.Time
+	var maxLoop time.Duration
+	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/heap/live:bytes"}, {Name: "/memory/classes/total:bytes"}}
 	var avatarPending, mediaPending bool
 	avatarRetry := make(map[string]time.Time)
 	var lastPacket, lastPhotos []byte
@@ -142,17 +166,43 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			return nil
 		}
 		now := time.Now()
+		if !lastLoop.IsZero() && now.Sub(lastLoop) > maxLoop {
+			maxLoop = now.Sub(lastLoop)
+		}
+		lastLoop = now
+		if key != 0 {
+			lastInput = now
+		}
+		if nextPerf.IsZero() {
+			nextPerf = now.Add(10 * time.Second)
+		}
+		if now.After(nextPerf) {
+			metrics.Read(samples)
+			// Only numeric counters, never contact or message data.
+			fmt.Fprintf(os.Stdout, "Perf Go: views=%d max_view_ms=%d max_loop_ms=%d gc_cycles=%d live_bytes=%d sys_bytes=%d\n", views, maxView.Milliseconds(), maxLoop.Milliseconds(), samples[0].Value.Uint64(), samples[1].Value.Uint64(), samples[2].Value.Uint64())
+			nextPerf = now.Add(10 * time.Second)
+			maxView = 0
+			maxLoop = 0
+			views = 0
+		}
 		if c.Store.ID == nil || c.Store.Deleted {
 			return errors.New("Device unlinked; restart to pair again")
 		}
 		online := c.IsConnected() && c.IsLoggedIn()
 		if online && !wasOnline {
-			syncAt = now.Add(30 * time.Second)
-			backgroundAt = now.Add(15 * time.Second)
-			reconcileAt = now
+			backgroundAt = now.Add(30 * time.Second)
+			reconcileAt = backgroundAt
 		}
 		wasOnline = online
 		select {
+		case <-repairDone:
+			repairPending = false
+			if selected != "" {
+				if canonical, err := inbox.Canonical(ctx, s.DB, selected); err == nil {
+					selected = canonical
+				}
+			}
+			nextDraw = time.Time{}
 		case <-mediaDone:
 			mediaPending = false
 			nextDraw = time.Time{}
@@ -167,7 +217,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		select {
 		case err := <-reports:
-			status = err.Error()
+			// Background media failures must not overwrite connection/send status.
+			if !strings.HasPrefix(err.Error(), "profile photo:") && !strings.HasPrefix(err.Error(), "media preview:") {
+				status = err.Error()
+			}
 			nextDraw = time.Time{}
 		default:
 		}
@@ -271,27 +324,19 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			}
 		}
-		if online && !syncAt.IsZero() && now.After(syncAt) {
+		// The list query reads protocol contact names directly. Do not copy
+		// the entire address book every five minutes. X still requests a refresh.
+		idle := online && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
+		if idle && !repairPending && !avatarPending && !mediaPending && now.After(reconcileAt) {
 			select {
-			case syncNow <- struct{}{}:
+			case repairNow <- struct{}{}:
+				repairPending = true
+				reconcileAt = now.Add(10 * time.Second)
 			default:
 			}
-			syncAt = now.Add(5 * time.Minute)
-		}
-		if !composing && now.After(reconcileAt) {
-			// Bounded repair of old PN/LID duplicates. Retain selected chat by
-			// resolving its ID after the merge.
-			if err := s.Reconcile(ctx); err != nil {
-				status = "Contact merge failed"
-			} else if selected != "" {
-				canonical, err := inbox.Canonical(ctx, s.DB, selected)
-				if err == nil {
-					selected = canonical
-				}
-			}
-			reconcileAt = now.Add(5 * time.Second)
 		}
 		if !composing && (forceDraw || key != 0 || now.After(nextDraw)) {
+			viewStarted := time.Now()
 			var err error
 			if !composing {
 				chats, err = s.Chats(ctx, offset, filter)
@@ -334,7 +379,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				view.Chats = append(view.Chats, inbox.ViewChat{Name: ch.Name, Preview: ch.Preview, Stamp: stamp, Unread: ch.Unread, Group: strings.HasSuffix(ch.JID, "@g.us"), Pinned: ch.Pinned})
 				if photo, checked, err := s.Avatar(ctx, ch.JID); err == nil {
 					inbox.PutViewAvatar(photos, row, photo)
-					if online && !composing && !pending && !avatarPending && !mediaPending && now.After(backgroundAt) && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
+					if idle && !repairPending && !avatarPending && !mediaPending && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
 						select {
 						case jobs <- ch.JID:
 							avatarPending = true
@@ -372,7 +417,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 						mediaKey := inbox.MediaKey{JID: selected, ID: m.ID}
 						if preview, available, checked, err := s.MediaPreview(ctx, mediaKey); err == nil && available {
 							inbox.PutViewAvatar(photos, inbox.ViewRows+len(view.Messages)-1, preview)
-							if len(preview) == 0 && online && !avatarPending && !mediaPending && !pending && now.After(backgroundAt) && now.Unix()-checked >= 3600 {
+							if len(preview) == 0 && idle && !repairPending && !avatarPending && !mediaPending && now.Unix()-checked >= 3600 {
 								select {
 								case mediaJobs <- mediaKey:
 									mediaPending = true
@@ -393,7 +438,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				lastPacket, lastPhotos = packet, photos
 				forceDraw = false
 			}
-			nextDraw = now.Add(time.Second)
+			elapsed := time.Since(viewStarted)
+			if elapsed > maxView {
+				maxView = elapsed
+			}
+			views++
+			nextDraw = time.Now().Add(2 * time.Second)
 		}
 		time.Sleep(16 * time.Millisecond)
 	}

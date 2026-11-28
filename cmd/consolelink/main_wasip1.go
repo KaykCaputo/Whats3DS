@@ -145,9 +145,22 @@ func (s *socket) Write(b []byte) (int, error) {
 	}
 	return total, nil
 }
+
+//go:wasmimport ctr membudget
+func membudget() uint32
+
 func run() error {
-	debug.SetMemoryLimit(14 << 20)
-	debug.SetGCPercent(40)
+	// The guest's soft GC target excludes the static WASM image. Only raise
+	// it when the host actually obtained the larger reservation.
+	limit, gc := int64(14<<20), 40
+	switch pages := membudget(); {
+	case pages >= 640:
+		limit, gc = 20<<20, 80
+	case pages >= 576:
+		limit, gc = 17<<20, 60
+	}
+	debug.SetMemoryLimit(limit)
+	debug.SetGCPercent(gc)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sessionStatus("Opening local session database...")

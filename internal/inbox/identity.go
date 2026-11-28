@@ -28,7 +28,7 @@ func Canonical(ctx context.Context, q Execer, jid string) (string, error) {
 	return pn + "@s.whatsapp.net", nil
 }
 
-const aliasPairs = `SELECT c.jid, m.pn||'@s.whatsapp.net' FROM ui_chats c JOIN whatsmeow_lid_map m ON c.jid=m.lid||'@lid' WHERE c.account=? AND m.pn<>'' LIMIT 8`
+const aliasPairs = `SELECT c.jid, m.pn||'@s.whatsapp.net' FROM ui_chats c JOIN whatsmeow_lid_map m ON m.lid=substr(c.jid,1,instr(c.jid,'@')-1) WHERE c.account=? AND c.jid LIKE '%@lid' AND m.pn<>'' LIMIT 1`
 const mergeChat = `INSERT INTO ui_chats(account,jid,name,rank,updated,unread,avatar,avatar_checked)
  SELECT account,?,name,rank,updated,unread,avatar,avatar_checked FROM ui_chats WHERE account=? AND jid=?
  ON CONFLICT(account,jid) DO UPDATE SET
