@@ -4,6 +4,10 @@ A small, unofficial WhatsApp Web client for the original Nintendo 3DS and 3DS XL
 
 Thanks to [devkitPro](https://github.com/devkitPro) and [Whatsmeow](https://github.com/tulir/whatsmeow) for doing all the hard work so I didn't have to.
 
+![Whats3DS running in Azahar with the conversation and chat list visible](assets/screenshots/whats3ds.png)
+
+> Contact names and profile photos have been blurred and pixelated for privacy.
+
 ## Install
 
 1. Download `whats3ds.3dsx` from **Releases** on GitHub.
