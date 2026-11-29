@@ -186,8 +186,11 @@ func (connection) QueryContext(ctx context.Context, q string, args []driver.Name
 	}
 	var used uint32
 	s := prepare(unsafe.StringData(q), uint32(len(q)), &used)
-	if s <= 0 {
-		return nil, fmt.Errorf("SQLite query preparation failed (%d)", s)
+	if s < 0 {
+		return nil, sqlError(-s)
+	}
+	if s == 0 {
+		return nil, errors.New("SQLite query contains no statement")
 	}
 	if err := bindings(s, args); err != nil {
 		finalize(s)

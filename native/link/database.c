@@ -1,5 +1,6 @@
 #include "bridge.h"
 #include "sqlite3-binding.h"
+#include "sqlite_platform.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <unistd.h>
@@ -11,6 +12,33 @@
 static sqlite3 *db;
 static bool checked_stale_lock;
 static sqlite3_stmt *statements[16];
+
+static void log_storage_error(const char *operation, int rc) {
+    switch (rc & 0xff) {
+    case SQLITE_IOERR:
+    case SQLITE_CANTOPEN:
+    case SQLITE_READONLY:
+    case SQLITE_FULL:
+    case SQLITE_CORRUPT:
+    case SQLITE_NOTADB:
+        link_diagnostic("SQLite %s: code=%d (%s), OS error=0x%08x\n",
+                        operation, rc, sqlite3_errstr(rc),
+                        db ? (unsigned)sqlite3_system_errno(db) : 0);
+        break;
+    }
+}
+
+static bool session_directory(const char *path) {
+    if (mkdir(path, 0700) == 0)
+        return true;
+    const int error = errno;
+    struct stat info;
+    if (error == EEXIST && stat(path, &info) == 0 && S_ISDIR(info.st_mode))
+        return true;
+    link_diagnostic("SQLite cannot create %s: OS error=0x%08x\n", path, (unsigned)error);
+    return false;
+}
+
 static sqlite3_stmt *statement(U32 id) {
     if (!id || id >= sizeof(statements) / sizeof(*statements) ||
         !statements[id])
@@ -20,9 +48,15 @@ static sqlite3_stmt *statement(U32 id) {
 U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
     if (db)
         return SQLITE_BUSY;
-    mkdir("sdmc:/3ds", 0777);
-    mkdir("sdmc:/3ds/whats3ds", 0777);
-    mkdir("sdmc:/3ds/whats3ds/session", 0700);
+    if (!session_directory("sdmc:/3ds") ||
+        !session_directory("sdmc:/3ds/whats3ds") ||
+        !session_directory("sdmc:/3ds/whats3ds/session"))
+        return SQLITE_CANTOPEN;
+    int rc = link_sqlite_platform_init();
+    if (rc != SQLITE_OK) {
+        link_diagnostic("SQLite could not initialize the SD adapter: code=%d\n", rc);
+        return rc;
+    }
     // One foreground 3DS app owns the session. The Azahar launcher also
     // serializes instances of this profile. Only remove an empty stale lock;
     // preserve the database and rollback journal for SQLite's own recovery.
@@ -35,9 +69,9 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
         }
         checked_stale_lock = true;
     }
-    int rc = sqlite3_open_v2("/3ds/whats3ds/session/device.sqlite", &db,
-                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-                             "unix-dotfile");
+    rc = sqlite3_open_v2("/3ds/whats3ds/session/device.sqlite", &db,
+                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXRESCODE,
+                         "unix-dotfile");
     // Keep the SD lock and reuse the rollback journal between transactions.
     // This database has one owner, and FULL sync preserves crash recovery.
     if (rc == SQLITE_OK)
@@ -46,6 +80,7 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
                           "PRAGMA locking_mode=EXCLUSIVE;",
                           NULL, NULL, NULL);
     if (rc != SQLITE_OK) {
+        log_storage_error("open", rc);
         sqlite3_close(db);
         db = NULL;
     }
@@ -74,8 +109,10 @@ U32 i3_ctr7_prepare(wasmModuleInstance *i, U32 ptr, U32 size, U32 used) {
         if (statements[id])
             continue;
         int rc = sqlite3_prepare_v2(db, q, (int)size, &statements[id], &end);
-        if (rc != SQLITE_OK)
+        if (rc != SQLITE_OK) {
+            log_storage_error("prepare", rc);
             return -rc;
+        }
         uint32_t consumed = end - q;
         memcpy(result, &consumed, 4);
         return statements[id] ? id : 0;
@@ -107,7 +144,9 @@ U32 i3_ctr4_bind(wasmModuleInstance *i, U32 id, U32 index, U32 kind, U64 num,
 }
 U32 i3_ctr4_step(wasmModuleInstance *i, U32 id) {
     link_ui_tick();
-    return sqlite3_step(statement(id));
+    const int rc = sqlite3_step(statement(id));
+    log_storage_error("step", rc);
+    return rc;
 }
 U32 i3_ctr7_columns(wasmModuleInstance *i, U32 id) {
     return sqlite3_column_count(statement(id));
