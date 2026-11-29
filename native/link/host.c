@@ -523,10 +523,17 @@ static int link_session(void) {
     pairing_screen("Connecting to WhatsApp...", false);
     i3_ctr7_display(NULL, 0, 0);
     void *soc = memalign(4096, 1 << 20);
-    bool sockets = soc && R_SUCCEEDED(socInit(soc, 1 << 20));
-    bool entropy = R_SUCCEEDED(sslcInit(0));
-    bool rom = R_SUCCEEDED(romfsInit());
-    bool curl = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+    const Result soc_result = soc ? socInit(soc, 1 << 20) : -1;
+    const Result ssl_result = sslcInit(0);
+    const Result rom_result = romfsInit();
+    const CURLcode curl_result = curl_global_init(CURL_GLOBAL_DEFAULT);
+    bool sockets = R_SUCCEEDED(soc_result);
+    bool entropy = R_SUCCEEDED(ssl_result);
+    bool rom = R_SUCCEEDED(rom_result);
+    bool curl = curl_result == CURLE_OK;
+    link_diagnostic("Console init: soc=0x%08x ssl=0x%08x romfs=0x%08x curl=%d\n",
+                    (unsigned)soc_result, (unsigned)ssl_result, (unsigned)rom_result,
+                    (int)curl_result);
     if (sockets && entropy && rom && curl) {
         if (!setjmp(finished)) {
             m4_linkInstantiate(&module, NULL);
@@ -536,8 +543,10 @@ static int link_session(void) {
         }
         if (instantiated)
             m4_linkFreeInstance(&module);
-    } else
-        printf("Console services unavailable.\n");
+    } else {
+        const char *message = "Console services unavailable.";
+        link_record_stderr(message, strlen(message));
+    }
     if (ui_thread) {
         LightLock_Lock(&ui_lock); ui_stop=true; LightLock_Unlock(&ui_lock);
         threadJoin(ui_thread,UINT64_MAX); threadFree(ui_thread); ui_thread=NULL;

@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
 jobs=${JOBS:-4}
+package=${1:-3dsx}
 rev=ff9178509f278e7e958fb0850adabd1bdac1fc2a
 tools=build/tools
 mkdir -p "$tools" build/sqlite3
@@ -75,3 +76,7 @@ else
     set -- docker
 fi
 "$@" run --rm -u "$(id -u):$(id -g)" -v "$root:/src" -w /src "$image" make -j"$jobs" -f native/link/Makefile package
+
+if [ "$package" = cia ]; then
+    ./scripts/package-cia.sh
+fi

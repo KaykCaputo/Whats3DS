@@ -1,0 +1,87 @@
+BasicInfo:
+  Title: Whats3DS
+  ProductCode: CTR-P-W3DS
+  Logo: Homebrew
+
+RomFs:
+  RootPath: $(ROMFS)
+
+TitleInfo:
+  Category: Application
+  UniqueId: 0xF37D2
+
+Option:
+  UseOnSD: true
+  EnableCrypt: false
+  EnableCompress: false
+
+AccessControlInfo:
+  CoreVersion: 2
+  DescVersion: 2
+  ReleaseKernelMajor: "02"
+  ReleaseKernelMinor: "33"
+  MemoryType: Application
+  # The installed ARM executable uses the application pool alongside the Go heap.
+  SystemMode: 96MB
+  SystemModeExt: 124MB
+  SpecialMemoryArrange: true
+  IdealProcessor: 0
+  AffinityMask: 1
+  Priority: 16
+  HandleTableSize: 0x200
+  CanShareDeviceMemory: true
+  FileSystemAccess:
+    - DirectSdmc
+    - DirectSdmcWrite
+  MemoryMapping:
+    - 1f000000-1f5fffff:r
+  ServiceAccessControl:
+    - APT:U
+    - cfg:u
+    - fs:USER
+    - gsp::Gpu
+    - hid:USER
+    - ptm:sysm
+    - soc:U
+    - ssl:C
+  SystemCallAccess:
+    ControlMemory: 1
+    QueryMemory: 2
+    ExitProcess: 3
+    CreateThread: 8
+    ExitThread: 9
+    SleepThread: 10
+    GetThreadPriority: 11
+    CreateMutex: 19
+    ReleaseMutex: 20
+    CreateEvent: 23
+    SignalEvent: 24
+    ClearEvent: 25
+    CreateMemoryBlock: 30
+    MapMemoryBlock: 31
+    UnmapMemoryBlock: 32
+    CreateAddressArbiter: 33
+    ArbitrateAddress: 34
+    CloseHandle: 35
+    WaitSynchronization1: 36
+    WaitSynchronizationN: 37
+    DuplicateHandle: 39
+    GetSystemTick: 40
+    ConnectToPort: 45
+    SendSyncRequest: 50
+    GetResourceLimit: 56
+    GetResourceLimitLimitValues: 57
+    GetResourceLimitCurrentValues: 58
+    Break: 60
+
+SystemControlInfo:
+  SaveDataSize: 0KB
+  # Match __stacksize__ in the 3DSX host.
+  StackSize: 0x100000
+  Dependency:
+    cfg: 0x0004013000001702
+    gsp: 0x0004013000001C02
+    hid: 0x0004013000001D02
+    ptm: 0x0004013000002202
+    socket: 0x0004013000002E02
+    ssl: 0x0004013000002F02

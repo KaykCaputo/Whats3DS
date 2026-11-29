@@ -10,10 +10,17 @@ Thanks to [devkitPro](https://github.com/devkitPro) and [Whatsmeow](https://gith
 
 ## Install
 
+To install from the HOME Menu on a console with custom firmware and FBI, open **FBI → Remote Install → Scan QR Code** and scan the code on the release page. [FBI install QR code](https://github.com/KaykCaputo/Whats3DS/releases/latest)
+
+### Homebrew Launcher
+
 1. Download `whats3ds.3dsx` from **Releases** on GitHub.
 2. Copy it to `/3ds/Whats3DS/Whats3DS.3dsx` on your SD card and open it from the Homebrew Launcher.
-3. On your phone, open **WhatsApp → Linked devices → Link a device** and scan the QR shown on the lower screen.
+
+In either version, open **WhatsApp → Linked devices → Link a device** on your phone and scan the pairing QR shown in the app.
 
 To build locally, run `make build` with Go 1.26 and Docker. The file is saved to `build/whats3ds.3dsx`. Run `make run` to launch it in Azahar.
+
+Run `make cia` to also build `build/whats3ds.cia`.
 
 To disconnect, open **⋮ → Settings → Unlink device**.
