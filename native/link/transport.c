@@ -77,13 +77,14 @@ static void dial_worker(void *arg) {
     atomic_store(&dial->finished, true);
 }
 
-static void reap_connection(Dial *dial) {
-    threadJoin(dial->thread, UINT64_MAX);
+static bool reap_connection(Dial *dial, u64 timeout) {
+    if (threadJoin(dial->thread, timeout) != 0) return false;
     threadFree(dial->thread);
     dial->thread = NULL;
     dial->connection = NULL;
     memset(dial->read.data, 0, sizeof dial->read.data);
     memset(dial->write.data, 0, sizeof dial->write.data);
+    return true;
 }
 
 U32 i3_ctr4_dial(wasmModuleInstance *i, U32 ptr, U32 len) {
@@ -100,7 +101,7 @@ U32 i3_ctr4_dial(wasmModuleInstance *i, U32 ptr, U32 len) {
         Dial *dial = &dialers[id];
         if (dial->thread && atomic_load(&dial->cancelled) &&
             atomic_load(&dial->finished))
-            reap_connection(dial);
+            reap_connection(dial, UINT64_MAX);
         if (dial->thread)
             continue;
         CURL *s = curl_easy_init();
@@ -212,11 +213,21 @@ void i3_ctr6_hangup(wasmModuleInstance *i, U32 id) {
     if (!id || id >= TLS_SLOTS || !dialers[id].thread) return;
     Dial *dial = &dialers[id];
     atomic_store(&dial->cancelled, true);
-    if (atomic_load(&dial->finished)) reap_connection(dial);
+    if (atomic_load(&dial->finished)) reap_connection(dial, UINT64_MAX);
 }
-void link_shutdown_tls(void) {
+bool link_shutdown_tls(bool system_close) {
+    const u64 deadline = osGetTime() + 1000;
+    bool all_stopped = true;
     for (U32 id = 1; id < TLS_SLOTS; ++id)
         if (dialers[id].thread) atomic_store(&dialers[id].cancelled, true);
-    for (U32 id = 1; id < TLS_SLOTS; ++id)
-        if (dialers[id].thread) reap_connection(&dialers[id]);
+    for (U32 id = 1; id < TLS_SLOTS; ++id) {
+        if (!dialers[id].thread) continue;
+        // A stalled SOC call may ignore curl's cancellation. Let APT
+        // complete the process exit and reclaim the socket in that case.
+        const u64 now = osGetTime();
+        const u64 wait = !system_close ? UINT64_MAX :
+            now >= deadline ? 0 : (deadline - now) * 1000000ULL;
+        if (!reap_connection(&dialers[id], wait)) all_stopped = false;
+    }
+    return all_stopped;
 }

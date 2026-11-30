@@ -23,6 +23,17 @@ static size_t first_error_len;
 static bool first_error_complete;
 static U32 peak_pages, reserved_pages;
 static bool graphics_active;
+static bool system_closing;
+extern void (*__system_retAddr)(void);
+_Noreturn void __real___libctru_exit(int status);
+
+_Noreturn void __wrap___libctru_exit(int status) {
+    if (!system_closing) __real___libctru_exit(status);
+    // __appExit has already prepared the APT close callback. Keep the heap
+    // mapped until process termination, as it still holds worker stacks.
+    if (__system_retAddr) __system_retAddr();
+    svcExitProcess();
+}
 extern u32 __ctru_heap_size;
 
 // Keep the beginning of a fatal Go traceback, which otherwise scrolls off-screen.
@@ -148,7 +159,8 @@ static touchPosition pending_touch;
 // snapshots and actions; it cannot hold a UI lock during SQL or network work.
 static Thread ui_thread;
 static LightLock ui_lock;
-static bool ui_stop, ui_ready, ui_opened, ui_snapshot;
+static bool ui_stop, ui_ready, ui_opened, ui_snapshot, ui_paused, ui_abandon_graphics;
+static aptHookCookie ui_apt_hook;
 static LinkView ui_view;
 static uint8_t ui_photos[VIEW_PHOTO_SIZE];
 static uint16_t *ui_viewer_pixels;
@@ -165,6 +177,16 @@ static void scan_input(void) {
     u32 keys=hidKeysDown(); pending_keys |= keys;
     if (keys & KEY_TOUCH) hidTouchRead(&pending_touch);
 }
+// Register after Citro3D so the renderer is paused before Citro3D drains
+// its queue. Resume only after aptMainLoop has run every restore hook.
+static void ui_suspend(APT_HookType event, void *user) {
+    (void)user;
+    if (event != APTHOOK_ONSUSPEND && event != APTHOOK_ONSLEEP) return;
+    LightLock_Lock(&ui_lock);
+    ui_paused = true;
+    LightLock_Unlock(&ui_lock);
+}
+
 static void ui_worker(void *unused) {
     (void)unused;
     bool opened=link_ui_open();
@@ -177,6 +199,7 @@ static void ui_worker(void *unused) {
     int touch_x=0,touch_y=0,drag_y=0;
     bool moved=false;
     u64 repeat_at=0, awaiting_at=0, last_loop=osGetTime();
+    bool abandon_graphics = false;
     while (true) {
         bool stop, available;
         u64 now=osGetTime(), gap=now-last_loop;
@@ -185,6 +208,12 @@ static void ui_worker(void *unused) {
         ++ui_loops;
         if (gap>ui_max_gap) ui_max_gap=gap;
         stop=ui_stop; available=ui_action==0;
+        abandon_graphics=ui_abandon_graphics;
+        if (!stop && ui_paused) {
+            LightLock_Unlock(&ui_lock);
+            svcSleepThread(8000000ULL);
+            continue;
+        }
         bool snapshot=ui_snapshot;
         bool viewer_update=ui_viewer_pending;
         uint16_t *viewer_pixels=NULL;
@@ -279,9 +308,9 @@ static void ui_worker(void *unused) {
         if (next_busy!=busy) { busy=next_busy; link_ui_busy(busy); dirty=true; }
         if (dirty) {
             u64 started=osGetTime();
-            bool drawn=link_ui_redraw();
-            u64 elapsed=osGetTime()-started;
             LightLock_Lock(&ui_lock);
+            bool drawn = !ui_paused && link_ui_redraw();
+            u64 elapsed=osGetTime()-started;
             if (drawn) {
                 ++ui_frames;
                 ui_drawn_revision=revision;
@@ -294,17 +323,27 @@ static void ui_worker(void *unused) {
         // Keep input polling independent of snapshots and GPU queue status.
         svcSleepThread(8000000ULL);
     }
-    link_ui_close();
+    if (!abandon_graphics) link_ui_close();
 }
 // Existing SQL/TLS calls no longer need to redraw or scan HID.
 void link_ui_tick(void) {}
 static PrintConsole top_console, bottom_console;
+static void check_application_lifecycle(void) {
+    if (!aptMainLoop()) {
+        // Do not wait for Go workers after the HOME Menu orders a close.
+        // Native cleanup finalizes SQLite and stops graphics and transport.
+        wasi_exit(0);
+    }
+    if (graphics_active && ui_paused) {
+        LightLock_Lock(&ui_lock);
+        ui_paused = false;
+        LightLock_Unlock(&ui_lock);
+    }
+}
+
 static void link_wait(U64 ns) {
     do {
-        if (!aptMainLoop()) {
-            cancelled = true;
-            wasi_exit(1);
-        }
+        check_application_lifecycle();
         if (!graphics_active) scan_input();
         if (!workspace && (pending_keys & (KEY_B | KEY_START))) {
             cancelled = true;
@@ -398,7 +437,7 @@ void i3_ctr6_status(wasmModuleInstance *i, U32 ptr, U32 len) {
 }
 
 U32 i3_ctr5_input(wasmModuleInstance *i) {
-    if (!aptMainLoop()) return 32;
+    check_application_lifecycle();
     if (graphics_active) {
         LightLock_Lock(&ui_lock);
         U32 action=ui_exit_requested?32:ui_action; ui_action=0;
@@ -433,7 +472,7 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
     if (!graphics_active) {
         workspace=true;
         LightLock_Init(&ui_lock);
-        ui_stop=ui_ready=ui_opened=ui_snapshot=ui_exit_requested=false;
+        ui_stop=ui_ready=ui_opened=ui_snapshot=ui_exit_requested=ui_paused=ui_abandon_graphics=false;
         ui_revision=ui_drawn_revision=ui_media_mask=0;
         ui_viewer_pixels=NULL; ui_viewer_pending=false;
         ui_action=ui_issued=ui_consumed=ui_snapshot_ack=0; ui_composed[0]=0;
@@ -456,6 +495,7 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
             link_record_stderr(err,strlen(err));
             wasi_exit(1);
         }
+        aptHook(&ui_apt_hook, ui_suspend, NULL);
     }
     const LinkView *view=(const LinkView *)link_buffer(i,top,tn);
     const uint8_t *photos=an?link_buffer(i,avatar,an):NULL;
@@ -519,6 +559,7 @@ void i3_ctr6_relink(wasmModuleInstance *i) { should_relink = true; }
 
 static int link_session(void) {
     should_relink = false;
+    system_closing = false;
     cancelled = false;
     workspace = false; graphics_active = false; pending_keys = 0; ui_thread=NULL; exit_code = 1;
     instantiated = false;
@@ -561,26 +602,38 @@ static int link_session(void) {
         const char *message = "Console services unavailable.";
         link_record_stderr(message, strlen(message));
     }
+    system_closing = aptShouldClose();
     if (ui_thread) {
-        LightLock_Lock(&ui_lock); ui_stop=true; LightLock_Unlock(&ui_lock);
-        threadJoin(ui_thread,UINT64_MAX); threadFree(ui_thread); ui_thread=NULL;
-        free(ui_viewer_pixels); ui_viewer_pixels=NULL;
-        graphics_active=false;
+        if (graphics_active) aptUnhook(&ui_apt_hook);
+        LightLock_Lock(&ui_lock);
+        ui_abandon_graphics = system_closing;
+        ui_stop = true;
+        LightLock_Unlock(&ui_lock);
+        const u64 timeout = system_closing ? 1000000000ULL : UINT64_MAX;
+        if (threadJoin(ui_thread, timeout) == 0) {
+            threadFree(ui_thread);
+            ui_thread = NULL;
+            free(ui_viewer_pixels);
+            ui_viewer_pixels = NULL;
+            graphics_active = false;
+        }
     }
-    link_shutdown_tls();
     link_shutdown_db();
-    if (curl)
+    bool tls_stopped = link_shutdown_tls(system_closing);
+    if (curl && tls_stopped)
         curl_global_cleanup();
     if (rom)
         romfsExit();
     if (entropy)
         sslcExit();
-    if (sockets)
-        socExit();
-    free(soc);
+    if (tls_stopped) {
+        if (sockets) socExit();
+        free(soc);
+    }
     link_diagnostic("Exit=%u peak=%u reserved=%u pages\n", exit_code, peak_pages, reserved_pages);
     bool log_saved = diagnostic != NULL;
     if (diagnostic) { fclose(diagnostic); diagnostic = NULL; }
+    if (system_closing) return 0;
     if (workspace && exit_code == 0) { gfxExit(); return 0; }
     if (workspace) {
         gfxSetDoubleBuffering(GFX_TOP,false); gfxSetDoubleBuffering(GFX_BOTTOM,false);
@@ -602,12 +655,14 @@ static int link_session(void) {
             break;
         gspWaitForVBlank();
     }
-    gfxExit();
+    system_closing = aptShouldClose();
+    if (!system_closing) gfxExit();
     return 0;
 }
 
 int link_mode(void) {
     int result;
-    do { result = link_session(); } while (should_relink && aptMainLoop());
+    do { result = link_session(); } while (should_relink && !system_closing && aptMainLoop());
+    system_closing = system_closing || aptShouldClose();
     return result;
 }
