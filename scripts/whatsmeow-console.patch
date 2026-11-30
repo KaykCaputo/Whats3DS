@@ -938,3 +938,26 @@
 +		t.Fatalf("streamed %d conversations, error %v", count, err)
 +	}
 +}
+--- a/store/sqlstore/store.go
++++ b/store/sqlstore/store.go
+@@ -14,2 +14,3 @@
+ 	"fmt"
++	"runtime"
+ 	"slices"
+@@ -339,2 +340,4 @@
+ 			nextKeyID++
++			// WASI has no goroutine preemption; allow network and UI work between keys.
++			runtime.Gosched()
+ 		}
+@@ -355,6 +358,9 @@
+ 	}
+-	return &keys.PreKey{
++	key := &keys.PreKey{
+ 		KeyPair: *keys.NewKeyPairFromPrivateKey(*(*[32]byte)(priv)),
+ 		KeyID:   id,
+-	}, nil
++	}
++	// Restoring an unuploaded key also performs a scalar multiplication.
++	runtime.Gosched()
++	return key, nil
+ })
