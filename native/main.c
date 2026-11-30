@@ -57,7 +57,7 @@ static uint32_t visible_media;
 static bool photos_pending;
 static C3D_Tex viewer_texture;
 static Tex3DS_SubTexture viewer_sub;
-static uint8_t *viewer_pixels;
+static uint16_t *viewer_pixels;
 static uint32_t viewer_width, viewer_height;
 static bool viewer_update, viewer_ready, viewer_failed;
 static bool editing, shift, symbols;
@@ -705,7 +705,7 @@ static void link_ui_upload(void) {
     }
     photos_pending=false;
 }
-void link_ui_set_viewer(uint8_t *pixels, uint32_t width, uint32_t height) {
+void link_ui_set_viewer(uint16_t *pixels, uint32_t width, uint32_t height) {
     free(viewer_pixels);
     viewer_pixels=pixels;
     viewer_width=width;
@@ -728,22 +728,30 @@ static void upload_viewer(void) {
     }
     viewer_failed=false;
     if (!viewer_pixels) return;
-    uint32_t tw=texture_side(viewer_width), th=texture_side(viewer_height);
-    viewer_ready=C3D_TexInit(&viewer_texture,tw,th,GPU_RGBA8);
-    viewer_failed=!viewer_ready;
+    uint32_t width = viewer_width, height = viewer_height;
+    uint32_t tw, th;
+    for (;;) {
+        tw = texture_side(width);
+        th = texture_side(height);
+        viewer_ready = C3D_TexInit(&viewer_texture, tw, th, GPU_RGB565);
+        if (viewer_ready || (width <= 48 && height <= 48)) break;
+        width = width > 1 ? width / 2 : 1;
+        height = height > 1 ? height / 2 : 1;
+    }
+    viewer_failed = !viewer_ready;
     if (viewer_ready) {
-        uint8_t *dst=viewer_texture.data;
-        memset(dst,0,(size_t)tw*th*4);
-        for (uint32_t y=0;y<viewer_height;++y) {
-            for (uint32_t x=0;x<viewer_width;++x) {
-                const uint8_t *src=viewer_pixels+4*(y*viewer_width+x);
-                uint8_t *out=dst+tiled_offset(x,y,tw);
-                out[0]=src[3]; out[1]=src[2]; out[2]=src[1]; out[3]=src[0];
+        uint16_t *dst = viewer_texture.data;
+        memset(dst, 0, (size_t)tw * th * sizeof *dst);
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                uint32_t sy = y * viewer_height / height;
+                uint32_t sx = x * viewer_width / width;
+                dst[tiled_offset(x, y, tw) / 4] = viewer_pixels[sy * viewer_width + sx];
             }
         }
-        viewer_sub=(Tex3DS_SubTexture){
-            .width=viewer_width,.height=viewer_height,.left=0,.top=1,
-            .right=(float)viewer_width/tw,.bottom=1-(float)viewer_height/th
+        viewer_sub = (Tex3DS_SubTexture){
+            .width = width, .height = height, .left = 0, .top = 1,
+            .right = (float)width / tw, .bottom = 1 - (float)height / th
         };
         C3D_TexSetFilter(&viewer_texture,GPU_LINEAR,GPU_LINEAR);
         C3D_TexFlush(&viewer_texture);

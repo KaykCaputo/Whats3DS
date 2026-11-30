@@ -62,6 +62,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	mediaJobs := make(chan mediaJob, 1)
 	mediaDone := make(chan struct{}, 1)
 	viewerJobs := make(chan viewerRequest, 1)
+	lowMemory := membudget() < 512
 	viewerDone := make(chan viewerResult, 1)
 	var viewer photoViewer
 	var imageTarget inbox.MediaKey
@@ -154,9 +155,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					return
 				}
 			case request := <-viewerJobs:
-				work, stop := context.WithTimeout(request.ctx, 25*time.Second)
-				image, err := whatsapp.OpenPhoto(work, c, s, request.key)
-				stop()
+				var image inbox.ViewerImage
+				err := feed.withBudget(request.ctx, 25*time.Second, func(work context.Context) error {
+					var err error
+					image, err = whatsapp.OpenPhoto(work, c, s, request.key, lowMemory)
+					return err
+				})
 				select {
 				case viewerDone <- viewerResult{request.ctx, image, err}:
 				case <-ctx.Done():
@@ -429,7 +433,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 			viewDirty = true
 		}
-		if viewer.ctx != nil && !viewer.queued && !feed.importing.Load() {
+		if viewer.ctx != nil && !viewer.queued {
 			select {
 			case viewerJobs <- viewerRequest{viewer.ctx, viewer.target}:
 				viewer.queued = true

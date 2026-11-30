@@ -15,16 +15,16 @@ const PreviewSide = 48
 func Thumbnail(data []byte) ([]byte, error) { return thumbnail(data, true) }
 func Preview(data []byte) ([]byte, error)   { return thumbnail(data, false) }
 func thumbnail(data []byte, crop bool) ([]byte, error) {
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	maxSide, maxPixels := 640, 640*640
-	if !crop {
-		maxSide, maxPixels = 1920, 2*1024*1024
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxSide || cfg.Height > maxSide || cfg.Width*cfg.Height > maxPixels {
+	const maxSide = 640
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxSide || cfg.Height > maxSide {
 		return nil, errors.New("avatar dimensions exceed memory limit")
+	}
+	if format == "jpeg" && cfg.Width*cfg.Height > 128*128 && !sequentialJPEG(data) {
+		return nil, errors.New("progressive JPEG exceeds thumbnail memory budget")
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {

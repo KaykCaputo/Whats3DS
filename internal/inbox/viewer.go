@@ -20,14 +20,20 @@ type ViewerImage struct {
 }
 
 // DecodeViewer keeps only screen-sized pixels after decoding the bounded source.
-func DecodeViewer(ctx context.Context, data []byte) (ViewerImage, error) {
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+func DecodeViewer(ctx context.Context, data []byte, maxPixels int) (ViewerImage, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return ViewerImage{}, err
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > viewerMaxSide ||
-		cfg.Height > viewerMaxSide || cfg.Width*cfg.Height > viewerMaxPixels {
+		cfg.Height > viewerMaxSide || cfg.Width*cfg.Height > min(viewerMaxPixels, maxPixels) {
 		return ViewerImage{}, errors.New("photo exceeds viewer dimensions")
+	}
+	// Progressive JPEG keeps a full set of frequency coefficients per
+	// component. A small compressed file can still need several MiB.
+	if maxPixels < viewerMaxPixels && format == "jpeg" &&
+		cfg.Width*cfg.Height > 128*128 && !sequentialJPEG(data) {
+		return ViewerImage{}, errors.New("progressive JPEG exceeds viewer memory budget")
 	}
 	if err := ctx.Err(); err != nil {
 		return ViewerImage{}, err
@@ -58,6 +64,31 @@ func DecodeViewer(ctx context.Context, data []byte) (ViewerImage, error) {
 		}
 	}
 	return ViewerImage{Width: w, Height: h, Pixels: pixels}, nil
+}
+
+// DecodeConfig has already validated the JPEG header. Walk marker segments
+// up to the frame header without mistaking bytes in APP metadata for markers.
+func sequentialJPEG(data []byte) bool {
+	for pos := 2; pos < len(data) && data[pos] == 0xff; {
+		for pos < len(data) && data[pos] == 0xff {
+			pos++
+		}
+		if pos+2 >= len(data) {
+			break
+		}
+		switch data[pos] {
+		case 0xc0, 0xc1: // Sequential frame.
+			return true
+		case 0xc2, 0xda, 0xd9: // Progressive frame, scan or end of image.
+			return false
+		}
+		size := int(data[pos+1])<<8 | int(data[pos+2])
+		if size < 2 {
+			break
+		}
+		pos += size + 1
+	}
+	return false
 }
 
 // ViewerFromPreview accepts the current RGBA cache and the original RGB

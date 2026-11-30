@@ -151,7 +151,7 @@ static LightLock ui_lock;
 static bool ui_stop, ui_ready, ui_opened, ui_snapshot;
 static LinkView ui_view;
 static uint8_t ui_photos[VIEW_PHOTO_SIZE];
-static uint8_t *ui_viewer_pixels;
+static uint16_t *ui_viewer_pixels;
 static uint32_t ui_viewer_width, ui_viewer_height;
 static bool ui_viewer_pending;
 static uint32_t ui_revision, ui_drawn_revision, ui_media_mask;
@@ -187,7 +187,7 @@ static void ui_worker(void *unused) {
         stop=ui_stop; available=ui_action==0;
         bool snapshot=ui_snapshot;
         bool viewer_update=ui_viewer_pending;
-        uint8_t *viewer_pixels=NULL;
+        uint16_t *viewer_pixels=NULL;
         uint32_t viewer_width=0, viewer_height=0;
         if (viewer_update) {
             viewer_pixels=ui_viewer_pixels;
@@ -468,12 +468,26 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
 U32 i3_ctr6_viewer(wasmModuleInstance *i,U32 ptr,U32 size,U32 width,U32 height) {
     if (!graphics_active || width>VIEWER_WIDTH || height>VIEWER_HEIGHT ||
         (width==0)!=(height==0) || size!=width*height*4) return 0;
-    uint8_t *pixels=NULL;
+    uint16_t *pixels = NULL;
     if (size) {
-        const uint8_t *src=link_buffer(i,ptr,size);
-        pixels=malloc(size);
-        if (!pixels) return 0;
-        memcpy(pixels,src,size);
+        const uint8_t *src = link_buffer(i, ptr, size);
+        uint32_t source_width = width, source_height = height;
+        for (;;) {
+            pixels = malloc(width * height * sizeof *pixels);
+            if (pixels) break;
+            if (width <= 48 && height <= 48) return 0;
+            width = width > 1 ? width / 2 : 1;
+            height = height > 1 ? height / 2 : 1;
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                uint32_t sy = y * source_height / height;
+                uint32_t sx = x * source_width / width;
+                const uint8_t *pixel = src + 4 * (sy * source_width + sx);
+                pixels[y * width + x] = ((pixel[0] & 0xf8) << 8) |
+                                       ((pixel[1] & 0xfc) << 3) | (pixel[2] >> 3);
+            }
+        }
     }
     LightLock_Lock(&ui_lock);
     free(ui_viewer_pixels);

@@ -17,7 +17,7 @@ _Static_assert(sizeof(LinkView) == 1887, "Go/native snapshot ABI mismatch");
 bool link_ui_open(void);
 void link_ui_close(void);
 void link_ui_draw(const LinkView *view, const uint8_t *avatars);
-void link_ui_set_viewer(uint8_t *pixels, uint32_t width, uint32_t height);
+void link_ui_set_viewer(uint16_t *pixels, uint32_t width, uint32_t height);
 bool link_ui_redraw(void);
 uint32_t link_ui_visible_media(void);
 void link_ui_busy(bool busy);
