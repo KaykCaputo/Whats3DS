@@ -741,6 +741,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					}
 					index := len(view.Messages)
 					entry := inbox.ViewMessage{Body: body, Stamp: chatTime(m.Stamp), Mine: m.Outgoing, Receipt: m.Receipt}
+					if view.ActiveGroup && !m.Outgoing {
+						entry.Sender = m.Sender
+					}
 					if m.HasMedia {
 						entry.MediaKind = uint8(m.Media.Kind)
 					} else if strings.HasPrefix(m.Body, "[Image]") {

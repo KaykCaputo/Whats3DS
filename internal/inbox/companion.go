@@ -52,8 +52,8 @@ rank=max(ui_chats.rank,excluded.rank), updated=max(ui_chats.updated,excluded.upd
 avatar=COALESCE(ui_chats.avatar,excluded.avatar),
 avatar_checked=CASE WHEN ui_chats.avatar IS NULL THEN excluded.avatar_checked ELSE ui_chats.avatar_checked END`
 
-const copyCompanionMessages = `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,body,stamp,outgoing)
-SELECT ?,jid,id,sender,body,stamp,outgoing FROM ui_messages WHERE account=? AND jid>? AND jid<=?`
+const copyCompanionMessages = `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing)
+SELECT ?,jid,id,sender,sender_jid,body,stamp,outgoing FROM ui_messages WHERE account=? AND jid>? AND jid<=?`
 
 const copyCompanionMedia = `INSERT INTO ui_media(account,jid,id,kind,descriptor,embedded,preview,checked)
 SELECT ?,jid,id,kind,descriptor,embedded,preview,0 FROM ui_media WHERE account=? AND jid>? AND jid<=?

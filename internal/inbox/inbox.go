@@ -10,7 +10,7 @@ import (
 )
 
 const Schema = `CREATE TABLE IF NOT EXISTS ui_chats (account TEXT NOT NULL, jid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, avatar BLOB, avatar_checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,jid));
-CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
+CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, sender_jid TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_messages_order ON ui_messages(account,jid,stamp DESC,id DESC);
 CREATE TABLE IF NOT EXISTS ui_history_pins (account TEXT NOT NULL, jid TEXT NOT NULL, pin INTEGER NOT NULL, PRIMARY KEY(account,jid));
 CREATE TABLE IF NOT EXISTS ui_companion_recovery (account TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,source));
@@ -33,13 +33,13 @@ type Chat struct {
 	Stamp     int64
 }
 type Message struct {
-	JID, ID, Sender, Body string
-	Stamp                 int64
-	Outgoing              bool
-	Receipt               ReceiptState
-	Media                 Media
-	HasMedia              bool
-	HasPreview            bool
+	JID, ID, Sender, SenderJID, Body string
+	Stamp                            int64
+	Outgoing                         bool
+	Receipt                          ReceiptState
+	Media                            Media
+	HasMedia                         bool
+	HasPreview                       bool
 }
 type Execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -47,7 +47,17 @@ type Execer interface {
 }
 
 func (s Store) Init(ctx context.Context) error {
-	_, err := s.DB.ExecContext(ctx, Schema+MediaSchema)
+	if _, err := s.DB.ExecContext(ctx, Schema+MediaSchema); err != nil {
+		return err
+	}
+	var hasSenderJID bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_messages') WHERE name='sender_jid')`).Scan(&hasSenderJID); err != nil {
+		return err
+	}
+	if hasSenderJID {
+		return nil
+	}
+	_, err := s.DB.ExecContext(ctx, `ALTER TABLE ui_messages ADD COLUMN sender_jid TEXT NOT NULL DEFAULT ''`)
 	return err
 }
 func (s Store) Name(ctx context.Context, q Execer, jid, name string, rank int) error {
@@ -95,11 +105,15 @@ func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, er
 	if m.JID == "" || m.ID == "" || m.Body == "" {
 		return false, nil
 	}
-	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), Limit(m.Body, 4096), m.Stamp, m.Outgoing)
+	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), m.SenderJID, Limit(m.Body, 4096), m.Stamp, m.Outgoing)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
+	if err == nil && n == 0 && m.SenderJID != "" {
+		// History can restore the participant ID on messages saved by older builds.
+		_, err = q.ExecContext(ctx, `UPDATE ui_messages SET sender_jid=? WHERE account=? AND jid=? AND id=? AND sender_jid=''`, m.SenderJID, s.Account, m.JID, m.ID)
+	}
 	return n > 0, err
 }
 
@@ -158,10 +172,23 @@ AND existing.jid=COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid))
 	return out, rows.Err()
 }
 func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,m.sender,m.body,m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0)
+	query := `SELECT m.id,m.sender,m.body,m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0)
 FROM ui_messages m LEFT JOIN ui_receipts r ON (r.account,r.jid,r.id)=(m.account,m.jid,m.id)
-LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)
-WHERE m.account=? AND m.jid=? ORDER BY m.stamp DESC,m.id DESC LIMIT 6 OFFSET ?`, s.Account, jid, offset)
+LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)`
+	if strings.HasSuffix(jid, "@g.us") {
+		query = strings.Replace(query, "m.id,m.sender,", `m.id,
+COALESCE(NULLIF(c.full_name,''),NULLIF(a.full_name,''),NULLIF(c.first_name,''),NULLIF(a.first_name,''),
+NULLIF(n.name,''),NULLIF(an.name,''),NULLIF(c.push_name,''),NULLIF(a.push_name,''),NULLIF(m.sender,''),'Unknown sender'),`, 1)
+		query += `
+LEFT JOIN whatsmeow_lid_map lp ON m.sender_jid=lp.lid||'@lid' AND lp.lid=substr(m.sender_jid,1,instr(m.sender_jid,'@')-1)
+LEFT JOIN whatsmeow_lid_map pl ON m.sender_jid=pl.pn||'@s.whatsapp.net' AND pl.pn=substr(m.sender_jid,1,instr(m.sender_jid,'@')-1)
+LEFT JOIN whatsmeow_contacts c ON c.our_jid=m.account AND c.their_jid=m.sender_jid
+LEFT JOIN whatsmeow_contacts a ON a.our_jid=m.account AND a.their_jid=COALESCE(lp.pn||'@s.whatsapp.net',pl.lid||'@lid')
+LEFT JOIN ui_chats n ON n.account=m.account AND n.jid=m.sender_jid AND n.rank>=4
+LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.whatsapp.net',pl.lid||'@lid') AND an.rank>=4`
+	}
+	query += ` WHERE m.account=? AND m.jid=? ORDER BY m.stamp DESC,m.id DESC LIMIT 6 OFFSET ?`
+	rows, err := s.DB.QueryContext(ctx, query, s.Account, jid, offset)
 	if err != nil {
 		return nil, err
 	}

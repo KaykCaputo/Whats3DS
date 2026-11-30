@@ -37,7 +37,7 @@ const mergeChat = `INSERT INTO ui_chats(account,jid,name,rank,updated,unread,ava
  unread=max(ui_chats.unread,excluded.unread),
  avatar=CASE WHEN excluded.avatar_checked>ui_chats.avatar_checked THEN excluded.avatar ELSE ui_chats.avatar END,
  avatar_checked=max(ui_chats.avatar_checked,excluded.avatar_checked)`
-const mergeMessages = `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,body,stamp,outgoing) SELECT account,?,id,sender,body,stamp,outgoing FROM ui_messages WHERE account=? AND jid=?`
+const mergeMessages = `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing) SELECT account,?,id,sender,sender_jid,body,stamp,outgoing FROM ui_messages WHERE account=? AND jid=?`
 const mergePins = `INSERT INTO ui_history_pins(account,jid,pin) SELECT account,?,pin FROM ui_history_pins WHERE account=? AND jid=? ON CONFLICT(account,jid) DO UPDATE SET pin=max(ui_history_pins.pin,excluded.pin)`
 const deleteAliasPins = `DELETE FROM ui_history_pins WHERE account=? AND jid=?`
 const mergeMedia = `INSERT INTO ui_media(account,jid,id,kind,descriptor,embedded,preview,checked)

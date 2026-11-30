@@ -81,7 +81,11 @@ func inboxMessage(jid string, e *events.Message) inbox.Message {
 	if sender == "" {
 		sender = e.Info.Sender.User
 	}
-	return inbox.Message{JID: jid, ID: e.Info.ID, Sender: sender, Body: messageBody(e), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}
+	var senderJID string
+	if e.Info.IsGroup && supported(e.Info.Sender) {
+		senderJID = e.Info.Sender.ToNonAD().String()
+	}
+	return inbox.Message{JID: jid, ID: e.Info.ID, Sender: sender, SenderJID: senderJID, Body: messageBody(e), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}
 }
 
 func messageBody(e *events.Message) string {

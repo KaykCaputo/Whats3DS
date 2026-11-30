@@ -19,7 +19,7 @@ enum {
 };
 
 typedef struct {
-    char text[LIMIT + 1];
+    char text[LIMIT + 1], sender[VIEW_SENDER];
     bool mine;
     char stamp[6];
     uint8_t receipt, media_kind, preview_slot;
@@ -259,8 +259,9 @@ static void top_screen(void) {
         } else if (has_media && sticker) {
             start = "";
         }
+        const bool show_sender = (live.active_group & 1) && !m->mine && m->sender[0];
         const int media_side = sticker ? 54 : 68;
-        const int max_lines = has_media ? 3 : 10;
+        const int max_lines = has_media ? 3 : (show_sender ? 8 : 9);
         while (*start && count < max_lines) {
             start += wrap_line(lines[count++], start);
             while (*start == ' ')
@@ -272,10 +273,17 @@ static void top_screen(void) {
             if (w > widest)
                 widest = w;
         }
+        char sender[VIEW_SENDER];
+        memcpy(sender, m->sender, sizeof sender);
+        if (show_sender) {
+            fit_text(sender, 320);
+            int sender_width = (int)(width(sender) * .96f) + 1;
+            if (sender_width > widest) widest = sender_width;
+        }
         int bubble = widest + 22;
         if (bubble < 72)
             bubble = 72;
-        int h = count * 17 + 17;
+        int h = count * 17 + 17 + (show_sender ? 15 : 0);
         if (has_media) {
             if (bubble < media_side + 16) bubble = media_side + 16;
             h += media_side + 6;
@@ -294,6 +302,10 @@ static void top_screen(void) {
         }
         label(stamp_x, bottom - 13, m->stamp, muted, .39f);
         int text_y=bottom-h+2;
+        if (show_sender) {
+            label(x + 10, text_y, sender, accent, .48f);
+            text_y += 15;
+        }
         if (has_media) {
             if (media_count < VIEW_MEDIA_SLOTS) {
                 ++media_count;
@@ -660,8 +672,9 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
         memcpy(chat->draft,editing ? local_draft : live.draft,sizeof chat->draft);
         chat->count=live.messages;
         for (int i=0;i<live.messages;i++) {
-            live.history[i].body[120]=live.history[i].stamp[5]=0;
+            live.history[i].body[120]=live.history[i].sender[VIEW_SENDER-1]=live.history[i].stamp[5]=0;
             memcpy(chat->history[i].text,live.history[i].body,sizeof chat->history[i].text);
+            memcpy(chat->history[i].sender,live.history[i].sender,sizeof chat->history[i].sender);
             memcpy(chat->history[i].stamp,live.history[i].stamp,sizeof chat->history[i].stamp);
             chat->history[i].mine=(live.history[i].mine & 1) != 0;
             chat->history[i].receipt=(live.history[i].mine >> 1) & 3;
