@@ -561,7 +561,7 @@
 +}
 --- /dev/null
 +++ b/console_history.go
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,246 @@
 +package whatsmeow
 +
 +import (
@@ -572,6 +572,7 @@
 +	"encoding/binary"
 +	"fmt"
 +	"io"
++	"iter"
 +	"slices"
 +	"time"
 +
@@ -584,126 +585,6 @@
 +
 +const consoleHistoryBatchBytes = 96 << 10
 +const consoleHistoryBatchItems = 16
-+
-+func visitHistoryFields(data []byte, visit func(protowire.Number, protowire.Type, []byte, []byte) error) error {
-+	for len(data) > 0 {
-+		number, kind, tagLen := protowire.ConsumeTag(data)
-+		if tagLen < 0 {
-+			return protowire.ParseError(tagLen)
-+		}
-+		valueLen := protowire.ConsumeFieldValue(number, kind, data[tagLen:])
-+		if valueLen < 0 {
-+			return protowire.ParseError(valueLen)
-+		}
-+		end := tagLen + valueLen
-+		if err := visit(number, kind, data[:end], data[tagLen:end]); err != nil {
-+			return err
-+		}
-+		data = data[end:]
-+	}
-+	return nil
-+}
-+
-+// The wire buffer is small compared with a fully expanded protobuf graph.
-+// Decode only fields consumed by the inbox or the protocol store.
-+func visitConsoleHistory(data []byte, accept func(*waHistorySync.HistorySync) error) error {
-+	var header []byte
-+	if err := visitHistoryFields(data, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
-+		if number == 1 || number == 5 || number == 6 {
-+			header = append(header, field...)
-+			if len(header) > 1024 {
-+				return fmt.Errorf("invalid history header")
-+			}
-+		}
-+		return nil
-+	}); err != nil {
-+		return err
-+	}
-+	var buffer []byte
-+	options := proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 64}
-+	emit := func(batch []byte) error {
-+		buffer = append(buffer[:0], header...)
-+		buffer = append(buffer, batch...)
-+		var history waHistorySync.HistorySync
-+		if err := options.Unmarshal(buffer, &history); err != nil {
-+			return err
-+		}
-+		return accept(&history)
-+	}
-+	var metadata []byte
-+	var count int
-+	err := visitHistoryFields(data, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
-+		switch number {
-+		case 7, 8, 15, 16, 19, 20: // push names, settings, aliases, nonce, salt, contacts
-+		default:
-+			return nil
-+		}
-+		if len(field) > consoleHistoryBatchBytes {
-+			return nil
-+		}
-+		if count == consoleHistoryBatchItems || len(metadata)+len(field) > consoleHistoryBatchBytes {
-+			if err := emit(metadata); err != nil {
-+				return err
-+			}
-+			metadata, count = metadata[:0], 0
-+		}
-+		metadata = append(metadata, field...)
-+		count++
-+		return nil
-+	})
-+	if err != nil {
-+		return err
-+	}
-+	if len(metadata) > 0 {
-+		if err := emit(metadata); err != nil {
-+			return err
-+		}
-+	}
-+	var conversation []byte
-+	var framed []byte
-+	return visitHistoryFields(data, func(number protowire.Number, kind protowire.Type, _, value []byte) error {
-+		if number != 2 || kind != protowire.BytesType {
-+			return nil
-+		}
-+		raw, _ := protowire.ConsumeBytes(value)
-+		var fields []byte
-+		if err := visitHistoryFields(raw, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
-+			switch number {
-+			case 1, 5, 12, 13, 21, 22, 24, 28, 38, 43: // ID, timestamps, names, pin and privacy token
-+				if len(fields)+len(field) <= 16<<10 {
-+					fields = append(fields, field...)
-+				}
-+			}
-+			return nil
-+		}); err != nil {
-+			return err
-+		}
-+		conversation = append(conversation[:0], fields...)
-+		count = 0
-+		flush := func() error {
-+			framed = protowire.AppendTag(framed[:0], 2, protowire.BytesType)
-+			framed = protowire.AppendBytes(framed, conversation)
-+			return emit(framed)
-+		}
-+		if err := visitHistoryFields(raw, func(number protowire.Number, _ protowire.Type, field, _ []byte) error {
-+			if number != 2 || len(fields)+len(field) > consoleHistoryBatchBytes {
-+				return nil
-+			}
-+			if count == consoleHistoryBatchItems || len(conversation)+len(field) > consoleHistoryBatchBytes {
-+				if err := flush(); err != nil {
-+					return err
-+				}
-+				conversation, count = append(conversation[:0], fields...), 0
-+			}
-+			conversation = append(conversation, field...)
-+			count++
-+			return nil
-+		}); err != nil {
-+			return err
-+		}
-+		return flush()
-+	})
-+}
 +
 +func (cli *Client) importConsoleHistory(ctx context.Context, notif *waE2E.HistorySyncNotification) error {
 +	packed, err := cli.downloadConsoleHistoryCompressed(ctx, notif, 3<<20)
@@ -723,125 +604,219 @@
 +	})
 +}
 +
-+// streamConsoleHistory keeps only one top-level record in memory. Large
-+// conversation records are split by visitConsoleHistory before decoding.
-+func streamConsoleHistory(ctx context.Context, packed []byte, kind waHistorySync.HistorySync_HistorySyncType, accept func(*waHistorySync.HistorySync) error) error {
-+	const decompressedBudget = 32 << 20
-+	const conversationBudget = 1 << 20
-+	header := protowire.AppendTag(nil, 1, protowire.VarintType)
-+	header = protowire.AppendVarint(header, uint64(kind))
-+	// Install address and identity data before canonicalizing conversations.
-+	for messages := 0; messages < 2; messages++ {
-+		reader, err := zlib.NewReader(bytes.NewReader(packed))
++// readFields leaves length-delimited values in the reader so an unknown field
++// or a whole conversation can be skipped without allocating its wire size.
++func readFields(ctx context.Context, r *bufio.Reader, visit func(protowire.Number, []byte, *io.LimitedReader) error) error {
++	var prefix [20]byte
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		tag, err := binary.ReadUvarint(r)
++		if err == io.EOF {
++			return nil
++		}
 +		if err != nil {
 +			return err
 +		}
-+		read := func() error {
-+			limit := &io.LimitedReader{R: reader, N: decompressedBudget + 1}
-+			input := bufio.NewReaderSize(limit, 16<<10)
-+			var record, batch, frame []byte
-+			count := 0
-+			flush := func() error {
-+				if count == 0 {
-+					return nil
-+				}
-+				err := visitConsoleHistory(batch, accept)
-+				batch, count = batch[:0], 0
-+				return err
++		number, wire := protowire.DecodeTag(tag)
++		if !number.IsValid() {
++			return fmt.Errorf("invalid history tag")
++		}
++		head := protowire.AppendVarint(prefix[:0], tag)
++		var length int64
++		switch wire {
++		case protowire.BytesType, protowire.VarintType:
++			n, err := binary.ReadUvarint(r)
++			if err != nil {
++				return io.ErrUnexpectedEOF
 +			}
-+			for {
-+				if err := ctx.Err(); err != nil {
-+					return err
++			head = protowire.AppendVarint(head, n)
++			if wire == protowire.BytesType {
++				if n > 32<<20 {
++					return fmt.Errorf("history field exceeds stream limit")
 +				}
-+				tag, err := binary.ReadUvarint(input)
-+				if limit.N == 0 {
-+					return fmt.Errorf("history stream exceeds console limit")
-+				}
-+				if err == io.EOF {
-+					return flush()
-+				}
-+				if err != nil {
-+					return err
-+				}
-+				number, wire := protowire.DecodeTag(tag)
-+				switch wire {
-+				case protowire.VarintType:
-+					value, err := binary.ReadUvarint(input)
-+					if err != nil {
-+						return err
-+					}
-+					if number == 1 {
-+						header = protowire.AppendVarint(protowire.AppendTag(header[:0], 1, wire), value)
-+					}
-+				case protowire.Fixed32Type, protowire.Fixed64Type:
-+					size := int64(4)
-+					if wire == protowire.Fixed64Type {
-+						size = 8
-+					}
-+					if _, err := io.CopyN(io.Discard, input, size); err != nil {
-+						return err
-+					}
-+				case protowire.BytesType:
-+					size, err := binary.ReadUvarint(input)
-+					if err != nil {
-+						return err
-+					}
-+					if size > decompressedBudget {
-+						return fmt.Errorf("history record exceeds console limit")
-+					}
-+					known := number == 7 || number == 8 || number == 15 || number == 16 || number == 19 || number == 20
-+					keep := messages == 0 && known && size <= consoleHistoryBatchBytes ||
-+						messages == 1 && number == 2 && size <= conversationBudget
-+					if !keep {
-+						if _, err := io.CopyN(io.Discard, input, int64(size)); err != nil {
-+							return err
-+						}
-+						continue
-+					}
-+					record = protowire.AppendTag(record[:0], number, wire)
-+					record = protowire.AppendVarint(record, size)
-+					start := len(record)
-+					record = slices.Grow(record, int(size))[:start+int(size)]
-+					if _, err := io.ReadFull(input, record[start:]); err != nil {
-+						return err
-+					}
-+					if messages == 1 {
-+						frame = append(frame[:0], header...)
-+						frame = append(frame, record...)
-+						if err := visitConsoleHistory(frame, accept); err != nil {
-+							return err
-+						}
-+						continue
-+					}
-+					if count == consoleHistoryBatchItems || len(batch)+len(record) > consoleHistoryBatchBytes {
-+						if err := flush(); err != nil {
-+							return err
-+						}
-+					}
-+					if count == 0 {
-+						batch = append(batch, header...)
-+					}
-+					batch = append(batch, record...)
-+					count++
-+				default:
-+					return fmt.Errorf("unsupported history wire type %d", wire)
-+				}
++				length = int64(n)
++			}
++		case protowire.Fixed32Type:
++			length = 4
++		case protowire.Fixed64Type:
++			length = 8
++		default:
++			return fmt.Errorf("unsupported history wire type %d", wire)
++		}
++		value := io.LimitedReader{R: r, N: length}
++		if err := visit(number, head, &value); err != nil {
++			return err
++		}
++		if value.N > 0 {
++			if _, err := r.Discard(int(value.N)); err != nil {
++				return io.ErrUnexpectedEOF
 +			}
 +		}
-+		err = read()
-+		reader.Close()
++	}
++}
++
++func appendField(dst, head []byte, value *io.LimitedReader) ([]byte, error) {
++	dst = append(dst, head...)
++	start := len(dst)
++	dst = slices.Grow(dst, int(value.N))[:start+int(value.N)]
++	_, err := io.ReadFull(value, dst[start:])
++	return dst, err
++}
++
++func scanHistory(ctx context.Context, packed []byte, visit func(protowire.Number, []byte, *io.LimitedReader) error) error {
++	reader, err := zlib.NewReader(bytes.NewReader(packed))
++	if err != nil {
++		return err
++	}
++	defer reader.Close()
++	limit := io.LimitedReader{R: reader, N: (32 << 20) + 1}
++	err = readFields(ctx, bufio.NewReaderSize(&limit, 16<<10), visit)
++	if limit.N == 0 {
++		return fmt.Errorf("history stream exceeds console limit")
++	}
++	return err
++}
++
++// A second cursor reads the conversation metadata ahead of its messages.
++// Protobuf fields can arrive in any order, including the chat ID after a message.
++func conversationHeaders(ctx context.Context, packed []byte) iter.Seq2[[]byte, error] {
++	return func(yield func([]byte, error) bool) {
++		err := scanHistory(ctx, packed, func(n protowire.Number, _ []byte, v *io.LimitedReader) error {
++			if n != 2 {
++				return nil
++			}
++			var fields []byte
++			err := readFields(ctx, bufio.NewReader(v), func(n protowire.Number, h []byte, v *io.LimitedReader) error {
++				switch n {
++				case 1, 5, 12, 13, 21, 22, 24, 28, 38, 43:
++					if int64(len(fields)+len(h))+v.N > 16<<10 {
++						return fmt.Errorf("conversation metadata exceeds console limit")
++					}
++					var err error
++					fields, err = appendField(fields, h, v)
++					return err
++				}
++				return nil
++			})
++			if err != nil {
++				return err
++			}
++			if !yield(fields, nil) {
++				return context.Canceled
++			}
++			return nil
++		})
 +		if err != nil {
++			yield(nil, err)
++		}
++	}
++}
++
++func streamConsoleHistory(ctx context.Context, packed []byte, kind waHistorySync.HistorySync_HistorySyncType, accept func(*waHistorySync.HistorySync) error) error {
++	options := proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 64}
++	emit := func(data []byte) error {
++		history := waHistorySync.HistorySync{SyncType: kind.Enum()}
++		if err := (proto.UnmarshalOptions{Merge: true, DiscardUnknown: true, RecursionLimit: 64}).Unmarshal(data, &history); err != nil {
++			return err
++		}
++		return accept(&history)
++	}
++	// Install global identities before resolving any conversation.
++	var batch []byte
++	count := 0
++	err := scanHistory(ctx, packed, func(n protowire.Number, h []byte, v *io.LimitedReader) error {
++		switch n {
++		case 1:
++			if _, wire, num := protowire.ConsumeTag(h); num > 0 && wire == protowire.VarintType {
++				value, _ := protowire.ConsumeVarint(h[num:])
++				kind = waHistorySync.HistorySync_HistorySyncType(value)
++			}
++			return nil
++		case 7, 8, 15, 16, 19, 20:
++		default:
++			return nil
++		}
++		size := int64(len(h)) + v.N
++		if size > consoleHistoryBatchBytes {
++			return fmt.Errorf("history metadata exceeds batch limit")
++		}
++		if count == consoleHistoryBatchItems || int64(len(batch))+size > consoleHistoryBatchBytes {
++			if err := emit(batch); err != nil {
++				return err
++			}
++			batch, count = batch[:0], 0
++		}
++		count++
++		var err error
++		batch, err = appendField(batch, h, v)
++		return err
++	})
++	if err != nil {
++		return err
++	}
++	if count > 0 {
++		if err := emit(batch); err != nil {
 +			return err
 +		}
 +	}
-+	return nil
++	next, stop := iter.Pull2(conversationHeaders(ctx, packed))
++	defer stop()
++	return scanHistory(ctx, packed, func(n protowire.Number, _ []byte, v *io.LimitedReader) error {
++		if n != 2 {
++			return nil
++		}
++		fields, err, ok := next()
++		if err != nil {
++			return err
++		}
++		if !ok {
++			return io.ErrUnexpectedEOF
++		}
++		batch = append(batch[:0], fields...)
++		count = 0
++		flush := func() error {
++			var conv waHistorySync.Conversation
++			if err := options.Unmarshal(batch, &conv); err != nil {
++				return err
++			}
++			return accept(&waHistorySync.HistorySync{SyncType: kind.Enum(), Conversations: []*waHistorySync.Conversation{&conv}})
++		}
++		err = readFields(ctx, bufio.NewReader(v), func(n protowire.Number, h []byte, v *io.LimitedReader) error {
++			if n != 2 {
++				return nil
++			}
++			size := int64(len(h)) + v.N
++			if int64(len(fields))+size > consoleHistoryBatchBytes {
++				return fmt.Errorf("history message exceeds batch limit")
++			}
++			if count == consoleHistoryBatchItems || int64(len(batch))+size > consoleHistoryBatchBytes {
++				if err := flush(); err != nil {
++					return err
++				}
++				batch, count = append(batch[:0], fields...), 0
++			}
++			count++
++			var err error
++			batch, err = appendField(batch, h, v)
++			return err
++		})
++		if err != nil {
++			return err
++		}
++		return flush()
++	})
 +}
 --- /dev/null
 +++ b/console_stream_guard_test.go
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,62 @@
 +package whatsmeow
 +
 +import (
++	"bytes"
++	"compress/zlib"
++	"context"
 +	"fmt"
 +	"testing"
 +
@@ -866,7 +841,15 @@
 +		t.Fatal(err)
 +	}
 +	messages, contacts, empty := 0, 0, 0
-+	err = visitConsoleHistory(raw, func(chunk *waHistorySync.HistorySync) error {
++	var packed bytes.Buffer
++	w := zlib.NewWriter(&packed)
++	if _, err := w.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	err = streamConsoleHistory(context.Background(), packed.Bytes(), h.GetSyncType(), func(chunk *waHistorySync.HistorySync) error {
 +		if chunk.GetSyncType() != h.GetSyncType() || len(chunk.InlineContacts) > consoleHistoryBatchItems {
 +			t.Fatal("metadata batch exceeded its bounds")
 +		}
@@ -949,13 +932,13 @@
 +func TestConsoleHistoryInputStreamsBeyondOldLimit(t *testing.T) {
 +	raw := protowire.AppendTag(nil, 1, protowire.VarintType)
 +	raw = protowire.AppendVarint(raw, uint64(waHistorySync.HistorySync_RECENT))
-+	for i := range 28 {
++	for i := range 3 {
 +		body, err := proto.Marshal(&waHistorySync.Conversation{ID: new(fmt.Sprintf("%d@g.us", i))})
 +		if err != nil {
 +			t.Fatal(err)
 +		}
 +		body = protowire.AppendTag(body, 63, protowire.BytesType)
-+		body = protowire.AppendBytes(body, make([]byte, 80<<10))
++		body = protowire.AppendBytes(body, make([]byte, (1<<20)+64))
 +		raw = protowire.AppendTag(raw, 2, protowire.BytesType)
 +		raw = protowire.AppendBytes(raw, body)
 +	}
@@ -978,7 +961,7 @@
 +		count++
 +		return nil
 +	})
-+	if err != nil || count != 28 {
++	if err != nil || count != 3 {
 +		t.Fatalf("streamed %d conversations, error %v", count, err)
 +	}
 +}
