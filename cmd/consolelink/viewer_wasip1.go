@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"unsafe"
 
 	"whats3ds/internal/inbox"
@@ -11,6 +12,25 @@ import (
 
 //go:wasmimport ctr viewer
 func nativeViewer(pixels *byte, size, width, height uint32) uint32
+
+//go:wasmimport ctr decodejpeg
+func nativeDecodeJPEG(src *byte, length uint32, dst *byte, capacity uint32) uint32
+
+func decodeOriginalPhoto(ctx context.Context, data []byte, pixelLimit int) (inbox.ViewerImage, error) {
+	if len(data) < 2 || data[0] != 0xff || data[1] != 0xd8 {
+		return inbox.DecodeViewer(ctx, data, pixelLimit)
+	}
+	if err := ctx.Err(); err != nil {
+		return inbox.ViewerImage{}, err
+	}
+	pixels := make([]byte, inbox.ViewerWidth*inbox.ViewerHeight*4)
+	size := nativeDecodeJPEG(unsafe.SliceData(data), uint32(len(data)), unsafe.SliceData(pixels), uint32(len(pixels)))
+	if size == 0 {
+		return inbox.ViewerImage{}, errors.New("original JPEG exceeds the decoder budget or is invalid")
+	}
+	width, height := int(size>>16), int(size&0xffff)
+	return inbox.ViewerImage{Width: width, Height: height, Pixels: pixels[:width*height*4]}, nil
+}
 
 type viewerRequest struct {
 	ctx context.Context

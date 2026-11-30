@@ -67,7 +67,7 @@ func (b *boundedMediaBody) Read(p []byte) (int, error) {
 }
 
 func previewDimensions(w, h uint32) bool {
-	return w <= 1920 && h <= 1920 && w*h <= 2*1024*1024
+	return w <= 3200 && h <= 3200
 }
 
 func captureMedia(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message) error {
@@ -157,11 +157,11 @@ var ErrNoPhoto = errors.New("no original or preview available")
 
 // OpenPhoto only reads the media record. Original and fallback pixels are
 // released with the viewer and are never written back to the database.
-func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, lowMemory bool) (inbox.ViewerImage, error) {
+func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, lowMemory bool, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
 	descriptor, outgoing, err := s.ImageDescriptor(ctx, key)
 	downloadLimit, pixelLimit := fullPhotoMax, 2*1024*1024
 	if lowMemory {
-		downloadLimit, pixelLimit = mediaMax, 640*640
+		downloadLimit, pixelLimit = photoMax, 640*640
 	}
 	var photo waE2E.ImageMessage
 	if err == nil && len(descriptor) > 0 && proto.Unmarshal(descriptor, &photo) == nil {
@@ -171,7 +171,7 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 		if c != nil && c.IsConnected() && c.IsLoggedIn() &&
 			photo.GetDirectPath() != "" && photo.GetFileLength() > 0 && photo.GetFileLength() <= uint64(downloadLimit) {
 			work, stop := context.WithTimeout(ctx, 18*time.Second)
-			image, err := downloadViewerPhoto(work, c, key, &photo, outgoing, downloadLimit, pixelLimit)
+			image, err := downloadViewerPhoto(work, c, key, &photo, outgoing, downloadLimit, pixelLimit, decode)
 			stop()
 			if err == nil {
 				return image, nil
@@ -196,7 +196,7 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 	return inbox.ViewerImage{}, ErrNoPhoto
 }
 
-func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.MediaKey, photo *waE2E.ImageMessage, outgoing bool, downloadLimit, pixelLimit int) (inbox.ViewerImage, error) {
+func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.MediaKey, photo *waE2E.ImageMessage, outgoing bool, downloadLimit, pixelLimit int, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
 	ctx = context.WithValue(ctx, mediaBudgetKey{}, downloadLimit)
 	data, err := c.Download(ctx, photo)
 	if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
@@ -209,7 +209,7 @@ func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.Med
 		return inbox.ViewerImage{}, err
 	}
 	defer clear(data)
-	return inbox.DecodeViewer(ctx, data, pixelLimit)
+	return decode(ctx, data, pixelLimit)
 }
 
 // Direct chats have the information needed for an authenticated retry in the
