@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=${CIA_VERSION:-0.1.0}
+version=${CIA_VERSION:-0.1.2}
 if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]?)(\.(0|[1-9][0-9]?)){2}$'; then
     echo "CIA_VERSION must be a major.minor.micro version." >&2
     exit 1
@@ -31,8 +31,11 @@ if [ ! -x "$makerom" ] && [ -z "${MAKEROM:-}" ]; then
     mv "$stage/makerom" "$makerom"
 fi
 
+# Bannertool packs assets/home-menu-banner.png and a silent WAV into this
+# CBMD so the HOME Menu can load the title's banner before launching it.
 "$makerom" -f cia -o build/whats3ds-next.cia -target t \
     -rsf native/whats3ds.rsf -DROMFS=build/link-c/romfs \
     -elf build/whats3ds.elf -icon build/whats3ds.smdh \
+    -banner assets/home-menu-banner.bnr \
     -major "$major" -minor "$minor" -micro "$micro"
 mv build/whats3ds-next.cia build/whats3ds.cia
