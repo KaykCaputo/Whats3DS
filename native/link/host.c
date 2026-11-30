@@ -75,7 +75,7 @@ wasmMemory *link_memory(U32 pages) {
     // Try up to 40 MiB on Old 3DS, 80 MiB on New 3DS, with fallbacks.
     bool new_model = false;
     APT_CheckNew3DS(&new_model);
-    const U32 candidates[] = {1280, 1024, 768, 640, 608, 576, 544, 512, 432};
+    const U32 candidates[] = {1280, 1024, 768, 640, 608, 576, 544, 512, 424, 400};
     link_diagnostic("Native heap=%u bytes; New3DS=%u\n", __ctru_heap_size, (unsigned)new_model);
     for (size_t n = 0; n < sizeof candidates / sizeof *candidates; ++n) {
         U32 budget = candidates[n];

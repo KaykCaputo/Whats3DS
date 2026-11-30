@@ -15,6 +15,7 @@ static sqlite3_stmt *statements[16];
 
 static void log_storage_error(const char *operation, int rc) {
     switch (rc & 0xff) {
+    case SQLITE_NOMEM:
     case SQLITE_IOERR:
     case SQLITE_CANTOPEN:
     case SQLITE_READONLY:
@@ -77,7 +78,7 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
     if (rc == SQLITE_OK)
         rc = sqlite3_exec(db,
                           "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-                          "PRAGMA locking_mode=EXCLUSIVE;",
+                          "PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-512;",
                           NULL, NULL, NULL);
     if (rc != SQLITE_OK) {
         log_storage_error("open", rc);

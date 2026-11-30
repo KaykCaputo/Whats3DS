@@ -161,7 +161,7 @@ func membudget() uint32
 func run() error {
 	// The guest's soft GC target excludes the static WASM image. Only raise
 	// it when the host actually obtained the larger reservation.
-	limit, gc := int64(14<<20), 40
+	limit, gc := int64(10<<20), 30
 	switch pages := membudget(); {
 	case pages >= 640:
 		limit, gc = 16<<20, 55
@@ -244,6 +244,7 @@ func run() error {
 	}}
 	client := whatsapp.NewClient(device, httpClient)
 	client.SynchronousAck = true
+	client.BackgroundEventCtx = ctx
 	feed := &historyFeed{}
 	feed.attach(client)
 	// The inbox reads saved contacts and pinned settings from the protocol

@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +23,7 @@ const historyPageSize = 24
 // the protocol's single history worker before the next page is requested.
 type historyFeed struct {
 	importing   atomic.Bool
+	budget      chan struct{}
 	finished    chan error
 	chat        string
 	anchor      inbox.Message
@@ -34,9 +37,16 @@ type historyFeed struct {
 
 func (h *historyFeed) attach(c *whatsmeow.Client) {
 	h.finished = make(chan error, 1)
-	c.ConsoleHistoryStarted = func() { h.importing.Store(true) }
+	h.budget = make(chan struct{}, 1)
+	c.ConsoleHistoryStarted = func() {
+		h.budget <- struct{}{}
+		h.importing.Store(true)
+		fmt.Fprintln(os.Stdout, "History sync started")
+	}
 	c.ConsoleHistoryFinished = func(notification *waE2E.HistorySyncNotification, err error) {
 		h.importing.Store(false)
+		<-h.budget
+		fmt.Fprintf(os.Stdout, "History sync finished: type=%d success=%t\n", notification.GetSyncType(), err == nil)
 		if notification.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
 			select {
 			case h.finished <- err:
@@ -44,6 +54,20 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 			}
 		}
 	}
+}
+
+// Let a waiting pin or media job use the working memory between history
+// notifications. Acquiring the slot is cancellable when a view closes.
+func (h *historyFeed) withBudget(ctx context.Context, timeout time.Duration, work func(context.Context) error) error {
+	select {
+	case h.budget <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-h.budget }()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return work(ctx)
 }
 
 type historyRequest struct {

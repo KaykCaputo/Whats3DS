@@ -91,7 +91,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				return
 			case <-repairNow:
 				work, stop := context.WithTimeout(ctx, 10*time.Second)
+
 				err := s.Reconcile(work)
+
 				stop()
 				if err != nil && ctx.Err() == nil {
 					select {
@@ -104,24 +106,28 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				default:
 				}
 			case manual := <-syncNow:
-				work, stop := context.WithTimeout(ctx, 25*time.Second)
-				pins, _ := s.PinsSynced(work)
-				contacts, _ := s.ContactsSynced(work)
-				var pinErr, contactErr error
-				if manual || !pins {
-					pinErr = c.FetchAppState(work, appstate.WAPatchRegularLow, true, false)
-					if pinErr == nil {
-						pinErr = s.MarkPinsSynced(work)
+				err := feed.withBudget(ctx, 25*time.Second, func(work context.Context) error {
+					pins, _ := s.PinsSynced(work)
+					contacts, _ := s.ContactsSynced(work)
+					var pinErr, contactErr error
+					if manual || !pins {
+
+						pinErr = c.FetchAppState(work, appstate.WAPatchRegularLow, true, false)
+
+						if pinErr == nil {
+							pinErr = s.MarkPinsSynced(work)
+						}
 					}
-				}
-				if manual || !contacts {
-					contactErr = c.FetchAppState(work, appstate.WAPatchCriticalUnblockLow, true, false)
-					if contactErr == nil {
-						contactErr = s.MarkContactsSynced(work)
+					if manual || !contacts {
+
+						contactErr = c.FetchAppState(work, appstate.WAPatchCriticalUnblockLow, true, false)
+
+						if contactErr == nil {
+							contactErr = s.MarkContactsSynced(work)
+						}
 					}
-				}
-				err := errors.Join(pinErr, contactErr)
-				stop()
+					return errors.Join(pinErr, contactErr)
+				})
 				pinSyncDone <- err == nil
 				if err != nil && manual {
 					select {
@@ -158,9 +164,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					return
 				}
 			case job := <-mediaJobs:
-				work, stop := context.WithTimeout(job.ctx, 25*time.Second)
-				err := whatsapp.RefreshMedia(work, c, s, job.key)
-				stop()
+				err := feed.withBudget(job.ctx, 25*time.Second, func(work context.Context) error {
+					return whatsapp.RefreshMedia(work, c, s, job.key)
+				})
 				if err != nil && !errors.Is(err, context.Canceled) {
 					select {
 					case reports <- fmt.Errorf("media preview: %w", err):
@@ -173,9 +179,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					return
 				}
 			case jid := <-jobs:
-				work, stop := context.WithTimeout(ctx, 25*time.Second)
-				err := whatsapp.RefreshAvatar(work, c, h, s, jid)
-				stop()
+				err := feed.withBudget(ctx, 25*time.Second, func(work context.Context) error {
+					return whatsapp.RefreshAvatar(work, c, h, s, jid)
+				})
 				if err != nil {
 					select {
 					case reports <- fmt.Errorf("profile photo: %w", err):
@@ -264,7 +270,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var onceUntil time.Time
 	var oncePending bool
 	composing := false
-	wasOnline := false
+	wasOnline, wasImporting := false, false
 	for ctx.Err() == nil {
 		key := input()
 		ack := key != 0 && key != 512
@@ -306,6 +312,11 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 		}
 		wasOnline = online
+		importing := feed.importing.Load()
+		if importing != wasImporting {
+			viewDirty = true
+			wasImporting = importing
+		}
 		select {
 		case err := <-recovery:
 			recovering = false
@@ -552,12 +563,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			oncePreview = nil
 			viewDirty = true
 		}
-		idle := online && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
+		backgroundReady := online && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
+		idle := backgroundReady && !importing
 		// All protocol and inbox writes use the same SQLite connection. Its
 		// change counter avoids rebuilding an unchanged view or rescanning
 		// aliases while idle. Throttle refreshes during bursts of writes.
 		version := totalChanges()
-		if idle && !pinsSynced && !pinSyncPending && !repairPending && !avatarPending && !mediaPending && !now.Before(pinRetryAt) {
+		if backgroundReady && !pinsSynced && !pinSyncPending && !repairPending && !avatarPending && !mediaPending && !now.Before(pinRetryAt) {
 			syncNow <- false
 			pinSyncPending = true
 		}
@@ -578,9 +590,6 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				historyStatus = newStatus
 				viewDirty = true
 			}
-		}
-		if cancelMedia != nil && feed.importing.Load() {
-			cancelMedia()
 		}
 		if report := mediaLayout(); uint32(report>>32) == layoutRevision && checkedRevision != layoutRevision {
 			checkedRevision = layoutRevision
@@ -604,8 +613,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			if !haveChats || chatVersion != version || chatOffset != offset || chatFilter != filter || chatSearch != search {
 				var err error
 				chats, err = s.Chats(ctx, offset, filter, search)
+				if errors.Is(err, errSQLiteMemory) {
+					viewDirty = true
+					time.Sleep(250 * time.Millisecond)
+					continue
+				}
 				if err != nil {
-					return err
+					return fmt.Errorf("load conversations: %w", err)
 				}
 				haveChats = true
 				chatVersion, chatOffset, chatFilter, chatSearch = version, offset, filter, search
@@ -637,7 +651,11 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				view.Status = historyStatus
 			}
 			if view.Status == "" {
-				if online {
+				if online && importing {
+					view.Status = "Syncing conversations..."
+				} else if online && len(chats) == 0 {
+					view.Status = "Waiting for conversations..."
+				} else if online {
 					view.Status = "Connected"
 				} else {
 					view.Status = "Reconnecting..."
@@ -674,13 +692,18 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 				// Keep the unread-filtered row visible while browsing it.
 				if visible >= 0 && ch.Unread > 0 && filter != 1 {
-					if err := s.Read(ctx, selected); err != nil {
-						return err
+					if err := s.Read(ctx, selected); err != nil && !errors.Is(err, errSQLiteMemory) {
+						return fmt.Errorf("mark conversation read: %w", err)
 					}
 				}
 				msgs, err := s.Messages(ctx, selected, older)
+				if errors.Is(err, errSQLiteMemory) {
+					viewDirty = true
+					time.Sleep(250 * time.Millisecond)
+					continue
+				}
 				if err != nil {
-					return err
+					return fmt.Errorf("load messages: %w", err)
 				}
 				if len(msgs) == 0 && older > 0 {
 					older = max(0, older-inbox.ViewMessages)
@@ -743,14 +766,14 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			}
 			if pictureCandidate.ID != "" && online && !recovering && !pending && !pinSyncPending &&
-				!repairPending && !mediaPending && !avatarPending && !oncePending && !feed.importing.Load() {
+				!repairPending && !mediaPending && !avatarPending && !oncePending && viewer.ctx == nil {
 				var jobContext context.Context
 				jobContext, cancelMedia = context.WithCancel(ctx)
 				mediaJobs <- mediaJob{key: pictureCandidate, ctx: jobContext}
 				mediaPending = true
 				pictureToLoad = pictureCandidate
 			}
-			if idle && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
+			if backgroundReady && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
 				jobs <- avatarTarget
 				avatarPending = true
 			}

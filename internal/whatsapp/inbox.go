@@ -96,9 +96,9 @@ func messageBody(e *events.Message) string {
 
 // AttachInbox registers before connection so early history and messages are not lost.
 func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error)) uint32 {
-	return c.AddEventHandler(func(event any) {
+	return c.AddEventHandlerWithSuccessStatus(func(event any) bool {
 		if ctx.Err() != nil || c.Store.ID == nil {
-			return
+			return true
 		}
 		s := inbox.Store{DB: db, Account: c.Store.ID.String()}
 		var err error
@@ -108,7 +108,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
 		case *events.HistorySync:
 			if e.Data == nil {
-				return
+				return true
 			}
 			contacts := e.Data.GetInlineContacts()
 			for start := 0; start < len(contacts); start += 24 {
@@ -329,6 +329,9 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 		if err != nil && ctx.Err() == nil {
 			report(fmt.Errorf("inbox storage: %w", err))
 		}
+		// A failed history commit must leave the remote blob available for retry.
+		_, history := event.(*events.HistorySync)
+		return !history || err == nil
 	})
 }
 func transaction(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {

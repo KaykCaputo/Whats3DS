@@ -546,7 +546,7 @@
 +}
 --- /dev/null
 +++ b/console_history.go
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,274 @@
 +package whatsmeow
 +
 +import (
@@ -567,8 +567,8 @@
 +	"google.golang.org/protobuf/proto"
 +)
 +
-+const consoleHistoryBatchBytes = 128 << 10
-+const consoleHistoryBatchItems = 24
++const consoleHistoryBatchBytes = 96 << 10
++const consoleHistoryBatchItems = 16
 +
 +func visitHistoryFields(data []byte, visit func(protowire.Number, protowire.Type, []byte, []byte) error) error {
 +	for len(data) > 0 {
@@ -700,7 +700,9 @@
 +			return err
 +		}
 +		cli.storeConsoleHistory(ctx, chunk)
-+		cli.dispatchEvent(&events.HistorySync{Data: chunk, Notification: notif})
++		if cli.dispatchEvent(&events.HistorySync{Data: chunk, Notification: notif}) {
++			return fmt.Errorf("could not persist history batch")
++		}
 +		time.Sleep(time.Millisecond)
 +		return nil
 +	})
