@@ -107,13 +107,14 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				default:
 				}
 			case manual := <-syncNow:
-				err := feed.withBudget(ctx, 25*time.Second, func(work context.Context) error {
+				work, stop := context.WithTimeout(ctx, 25*time.Second)
+				err := func() error {
 					pins, _ := s.PinsSynced(work)
 					contacts, _ := s.ContactsSynced(work)
 					var pinErr, contactErr error
 					if manual || !pins {
 
-						pinErr = c.FetchAppState(work, appstate.WAPatchRegularLow, true, false)
+						pinErr = c.FetchAppState(work, appstate.WAPatchRegularLow, manual, !manual)
 
 						if pinErr == nil {
 							pinErr = s.MarkPinsSynced(work)
@@ -121,14 +122,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					}
 					if manual || !contacts {
 
-						contactErr = c.FetchAppState(work, appstate.WAPatchCriticalUnblockLow, true, false)
+						contactErr = c.FetchAppState(work, appstate.WAPatchCriticalUnblockLow, manual, !manual)
 
 						if contactErr == nil {
 							contactErr = s.MarkContactsSynced(work)
 						}
 					}
 					return errors.Join(pinErr, contactErr)
-				})
+				}()
+				stop()
 				pinSyncDone <- err == nil
 				if err != nil && manual {
 					select {

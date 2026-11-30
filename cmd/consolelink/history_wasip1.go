@@ -38,6 +38,7 @@ type historyFeed struct {
 func (h *historyFeed) attach(c *whatsmeow.Client) {
 	h.finished = make(chan error, 1)
 	h.budget = make(chan struct{}, 1)
+	c.ConsoleAcquireSyncBudget = h.acquire
 	c.ConsoleHistoryStarted = func() {
 		h.budget <- struct{}{}
 		h.importing.Store(true)
@@ -58,13 +59,21 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 
 // Let a waiting pin or media job use the working memory between history
 // notifications. Acquiring the slot is cancellable when a view closes.
-func (h *historyFeed) withBudget(ctx context.Context, timeout time.Duration, work func(context.Context) error) error {
+func (h *historyFeed) acquire(ctx context.Context) (func(), error) {
 	select {
 	case h.budget <- struct{}{}:
+		return func() { <-h.budget }, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-	defer func() { <-h.budget }()
+}
+
+func (h *historyFeed) withBudget(ctx context.Context, timeout time.Duration, work func(context.Context) error) error {
+	release, err := h.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return work(ctx)

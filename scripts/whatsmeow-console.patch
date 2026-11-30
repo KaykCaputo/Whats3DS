@@ -193,7 +193,7 @@
  func (cli *Client) handleAppStateSyncKeyShare(ctx context.Context, keys *waE2E.AppStateSyncKeyShare) {
 --- a/download.go
 +++ b/download.go
-@@ -384,14 +384,25 @@
+@@ -384,14 +384,39 @@
  	return resp, nil
  }
  
@@ -211,6 +211,20 @@
 +	if limit, ok := ctx.Value(historyDownloadLimitKey{}).(int); ok {
 +		if resp.ContentLength > int64(limit) {
 +			return nil, fmt.Errorf("history sync exceeds console download limit")
++		}
++		if resp.ContentLength >= 0 && resp.ContentLength <= int64(limit) {
++			data := make([]byte, int(resp.ContentLength))
++			if _, err := io.ReadFull(resp.Body, data); err != nil {
++				return nil, err
++			}
++			var extra [1]byte
++			if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
++				if err != nil {
++					return nil, err
++				}
++				return nil, fmt.Errorf("media exceeded declared length")
++			}
++			return data, nil
 +		}
 +		data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 +		if len(data) > limit {
@@ -274,16 +288,17 @@
  	Store   *store.Device
  	Log     waLog.Logger
  	recvLog waLog.Logger
-@@ -110,6 +112,8 @@
+@@ -110,6 +112,9 @@
  
  	historySyncNotifications        chan *waE2E.HistorySyncNotification
  	historySyncHandlerStarted       atomic.Bool
++	ConsoleAcquireSyncBudget        func(context.Context) (release func(), err error)
 +	ConsoleHistoryStarted           func()
 +	ConsoleHistoryFinished          func(*waE2E.HistorySyncNotification, error)
  	ManualHistorySyncDownload       bool
  	DisableManualHistorySyncReceipt bool
  
-@@ -250,7 +254,10 @@
+@@ -250,7 +255,10 @@
  
  // Size of buffer for the channel that all incoming XML nodes go through.
  // In general it shouldn't go past a few buffered messages, but the channel is big to be safe.
@@ -295,7 +310,7 @@
  
  // NewClient initializes a new WhatsApp web client.
  //
-@@ -890,24 +897,60 @@
+@@ -890,24 +898,60 @@
  	cli.eventHandlersLock.Unlock()
  }
  
@@ -366,7 +381,7 @@
  	}
  	if !cli.isKeepAliveNode(node) {
  		cli.recvLog.Debugf("%s", node)
-@@ -920,21 +963,12 @@
+@@ -920,21 +964,12 @@
  	} else if cli.receiveResponse(ctx, node) {
  		// handled
  	} else if _, ok := cli.nodeHandlers[node.Tag]; ok {
@@ -391,7 +406,7 @@
  }
  
  func (cli *Client) handlerQueueLoop(evtCtx, connCtx context.Context, queue chan *waBinary.Node, closeWait chan struct{}) {
-@@ -946,6 +980,7 @@
+@@ -946,6 +981,7 @@
  		for {
  			select {
  			case node := <-queue:
@@ -399,7 +414,7 @@
  				// Make sure stream errors are handled even after disconnection so the appropriate auto-reconnect is done.
  				// Everything else
  				if node.Tag == "stream:error" {
-@@ -962,6 +997,7 @@
+@@ -962,6 +998,7 @@
  	for {
  		select {
  		case node := <-queue:
@@ -877,7 +892,21 @@
 +}
 --- a/appstate.go
 +++ b/appstate.go
-@@ -204,6 +204,9 @@
+@@ -42,6 +42,13 @@
+ func (cli *Client) fetchAppState(ctx context.Context, name appstate.WAPatchName, fullSync, onlyIfNotSynced bool) ([]any, error) {
+ 	if cli == nil {
+ 		return nil, ErrClientIsNil
++	}
++	if cli.ConsoleAcquireSyncBudget != nil {
++		release, err := cli.ConsoleAcquireSyncBudget(ctx)
++		if err != nil {
++			return nil, err
++		}
++		defer release()
+ 	}
+ 	cli.appStateSyncLock.Lock()
+ 	defer cli.appStateSyncLock.Unlock()
+@@ -204,6 +211,9 @@
  		evt := cli.dispatchAppState(ctx, name, mutation, fullSync)
  		if eventsToDispatch != nil && evt != nil {
  			*eventsToDispatch = append(*eventsToDispatch, evt)
@@ -887,6 +916,19 @@
  		}
  	}
  	return nil
+@@ -473,7 +483,11 @@
+ }
+ 
+ func (cli *Client) downloadExternalAppStateBlob(ctx context.Context, ref *waServerSync.ExternalBlobReference) ([]byte, error) {
+-	return cli.Download(ctx, ref)
++	const limit = 1 << 20
++	if ref.GetFileSizeBytes() > limit {
++		return nil, fmt.Errorf("app state snapshot exceeds console budget")
++	}
++	return cli.Download(context.WithValue(ctx, historyDownloadLimitKey{}, limit+64), ref)
+ }
+ 
+ func (cli *Client) fetchAppStatePatches(ctx context.Context, name appstate.WAPatchName, fromVersion uint64, snapshot bool) (*appstate.PatchList, error) {
 --- /dev/null
 +++ b/console_input_stream_test.go
 @@ -0,0 +1,50 @@
