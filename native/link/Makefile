@@ -14,8 +14,11 @@ $(OBJ)/%.o: $(GEN)/%.c $(GEN)/link.h
 
 .PHONY: package
 package: build/whats3ds.3dsx
-build/whats3ds.3dsx: build/whats3ds.elf $(GEN)/romfs/initial.bin
-	$(SDK)/tools/bin/smdhtool --create "Whats3DS" "Linked-device messaging" "Whats3DS" $(SDK)/libctru/default_icon.png build/whats3ds.smdh
+build/whats3ds.smdh: assets/icon.png native/link/Makefile
+	@mkdir -p $(@D)
+	$(SDK)/tools/bin/smdhtool --create "Whats3DS" "Linked-device messaging" "Whats3DS" $< $@
+
+build/whats3ds.3dsx: build/whats3ds.elf $(GEN)/romfs/initial.bin build/whats3ds.smdh
 	$(SDK)/tools/bin/3dsxtool $< $@ --smdh=build/whats3ds.smdh --romfs=$(GEN)/romfs
 build/whats3ds.elf: native/link/Makefile $(OBJECTS) build/sqlite3/sqlite.o native/main.c native/link/host.c native/link/database.c native/link/transport.c native/link/sqlite_platform.c native/link/sqlite_platform.h native/link/bridge.h native/link/view.h native/link/texture.h native/link/emoji.h native/link/emoji_codes.h native/link/emoji.S assets/emoji/atlas.rgba8 native/wasi_clock_io.inc native/trust.S assets/certs/DigiCert_Global_Root_G2.pem assets/certs/WhatsApp_TLS_Roots.pem
 	$(CC) $(FLAGS) -specs=3dsx.specs native/main.c native/link/host.c native/link/database.c native/link/transport.c native/link/sqlite_platform.c native/trust.S native/link/emoji.S $(OBJECTS) build/sqlite3/sqlite.o -L$(SDK)/portlibs/3ds/lib -L$(SDK)/libctru/lib -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lctru -lm -o $@
