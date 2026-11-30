@@ -59,7 +59,7 @@ type socket struct {
 	fd              int32
 	host            string
 	mu              sync.Mutex
-	writeMu         sync.Mutex
+	readMu, writeMu sync.Mutex
 	closed          bool
 	readBy, writeBy time.Time
 }
@@ -94,7 +94,7 @@ func (s *socket) SetDeadline(t time.Time) error {
 	s.writeBy = t
 	return nil
 }
-func (s *socket) transfer(b []byte, write bool) (int, error) {
+func (s *socket) transfer(b []byte, writeLimit time.Time) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
@@ -105,15 +105,18 @@ func (s *socket) transfer(b []byte, write bool) (int, error) {
 			return 0, net.ErrClosed
 		}
 		deadline := s.readBy
-		if write {
+		if !writeLimit.IsZero() {
 			deadline = s.writeBy
+			if deadline.IsZero() || writeLimit.Before(deadline) {
+				deadline = writeLimit
+			}
 		}
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			s.mu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
 		var n int32
-		if write {
+		if !writeLimit.IsZero() {
 			n = writetls(s.fd, unsafe.SliceData(b), uint32(len(b)))
 		} else {
 			n = readtls(s.fd, unsafe.SliceData(b), uint32(len(b)))
@@ -131,15 +134,21 @@ func (s *socket) transfer(b []byte, write bool) (int, error) {
 		}
 	}
 }
-func (s *socket) Read(b []byte) (int, error) { return s.transfer(b, false) }
+func (s *socket) Read(b []byte) (int, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	return s.transfer(b, time.Time{})
+}
 func (s *socket) Write(b []byte) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	limit := time.Now().Add(15 * time.Second)
 	total := 0
 	for total < len(b) {
-		n, err := s.transfer(b[total:], true)
+		n, err := s.transfer(b[total:], limit)
 		total += n
 		if err != nil {
+			s.Close()
 			return total, err
 		}
 	}
@@ -215,6 +224,9 @@ func run() error {
 			state := dialpoll(fd)
 			if state < 0 {
 				hangup(fd)
+				if state == -60 { // CURLE_PEER_FAILED_VERIFICATION
+					return nil, errors.New("WhatsApp certificate could not be verified; check the console date and time")
+				}
 				return nil, errors.New("TLS connection failed")
 			}
 			if state == 1 {
