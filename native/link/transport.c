@@ -15,7 +15,6 @@ typedef struct {
     atomic_int state;
     size_t length, count, offset;
     CURLcode result;
-    u64 elapsed;
     unsigned char data[TLS_CHUNK];
 } Transfer;
 
@@ -39,11 +38,9 @@ static int dial_progress(void *arg, curl_off_t a, curl_off_t b,
 
 static bool perform_transfer(Dial *dial, Transfer *io, bool write) {
     if (atomic_load(&io->state) != IO_PENDING) return false;
-    u64 started = osGetTime();
     io->count = 0;
     io->result = write ? curl_easy_send(dial->connection, io->data, io->length, &io->count)
                        : curl_easy_recv(dial->connection, io->data, io->length, &io->count);
-    io->elapsed = osGetTime() - started;
     atomic_store(&io->state, IO_DONE);
     return true;
 }
@@ -187,11 +184,6 @@ static U32 transfer(wasmModuleInstance *i, U32 id, U32 ptr, U32 len,
         break;
     default:
         return -1;
-    }
-    if (io->elapsed >= 250) {
-        link_diagnostic("TLS %s slow: slot=%u ms=%llu\n", write ? "write" : "read", id,
-                        (unsigned long long)io->elapsed);
-        io->elapsed = 0;
     }
     if (io->result != CURLE_OK) {
         CURLcode rc = io->result;
