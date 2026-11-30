@@ -14,9 +14,9 @@ $(OBJ)/%.o: $(GEN)/%.c $(GEN)/link.h
 
 .PHONY: package
 package: build/whats3ds.3dsx
-build/whats3ds.smdh: assets/icon.png native/link/Makefile
+build/whats3ds.smdh: assets/icon.png assets/icon-small.png native/link/Makefile
 	@mkdir -p $(@D)
-	$(SDK)/tools/bin/smdhtool --create "Whats3DS" "Linked-device messaging" "Whats3DS" $< $@
+	$(SDK)/tools/bin/smdhtool --create "Whats3DS" "Linked-device messaging" "Whats3DS" $< $@ assets/icon-small.png
 
 build/whats3ds.3dsx: build/whats3ds.elf $(GEN)/romfs/initial.bin build/whats3ds.smdh
 	$(SDK)/tools/bin/3dsxtool $< $@ --smdh=build/whats3ds.smdh --romfs=$(GEN)/romfs
