@@ -22,7 +22,7 @@ AccessControlInfo:
   ReleaseKernelMinor: "33"
   MemoryType: Application
   # The installed ARM executable uses the application pool alongside the Go heap.
-  SystemMode: 96MB
+  SystemMode: 64MB
   SystemModeExt: 124MB
   SpecialMemoryArrange: true
   IdealProcessor: 0
