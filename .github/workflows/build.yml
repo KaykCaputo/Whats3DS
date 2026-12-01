@@ -1,32 +1,41 @@
 name: Build Whats3DS
-
 on:
   push:
     branches: [main, master]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
-      - run: make build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Build packages
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_EVENT_NAME" == push ]]; then
+            version=${GITHUB_REF_NAME#v}
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            CIA_VERSION="$version" make cia
+            test -s build/whats3ds.cia
+          else
+            make build
+          fi
+          test -s build/whats3ds.3dsx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: whats3ds
-          path: build/whats3ds.3dsx
+          path: |
+            build/whats3ds.3dsx
+            build/whats3ds.cia
           if-no-files-found: error
-
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -34,17 +43,46 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: whats3ds
           path: dist
-      - name: Publish the 3DS build
+      - name: Generate release notes
+        shell: bash
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude "$GITHUB_REF_NAME" --exclude '*-*' HEAD 2>/dev/null || true)
+          {
+            printf '## Changes\n\n'
+            if [[ -n "$previous" ]]; then
+              git log --reverse --format='- %s (%h)' "$previous..HEAD"
+            else
+              git log --reverse --format='- %s (%h)' HEAD
+            fi
+            printf '\n'
+            cat .github/release-install.md
+            if [[ -n "$previous" ]]; then
+              printf '\n[Full changelog](https://github.com/%s/compare/%s...%s)\n' "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME"
+            fi
+          } > dist/release-notes.md
+          cp assets/whats3ds-fbi-qr.png dist/whats3ds-fbi-qr.png
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
+          test -s dist/whats3ds.cia
+          test -s dist/whats3ds.3dsx
+          test -s dist/whats3ds-fbi-qr.png
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/whats3ds.3dsx --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/whats3ds.3dsx --verify-tag --generate-notes
+            echo 'Release already exists; refusing to overwrite.' >&2
+            exit 1
           fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/whats3ds.cia dist/whats3ds.3dsx dist/whats3ds-fbi-qr.png \
+            --verify-tag --latest --title "$GITHUB_REF_NAME" \
+            --notes-file dist/release-notes.md

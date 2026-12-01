@@ -10,7 +10,13 @@ Thanks to [devkitPro](https://github.com/devkitPro) and [Whatsmeow](https://gith
 
 ## Install
 
-To install from the HOME Menu on a console with custom firmware and FBI, open **FBI → Remote Install → Scan QR Code** and scan the code on the release page. [FBI install QR code](https://github.com/KaykCaputo/Whats3DS/releases/latest)
+To install or update from the HOME Menu on a console with custom firmware and FBI, open **FBI → Remote Install → Scan QR Code** and scan the code below.
+
+This QR code always installs the latest stable release.
+
+![FBI installation QR code](assets/whats3ds-fbi-qr.png)
+
+[Download the latest CIA](https://github.com/KaykCaputo/Whats3DS/releases/latest/download/whats3ds.cia)
 
 ### Homebrew Launcher
 

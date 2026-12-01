@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=${CIA_VERSION:-0.1.3}
+version=${CIA_VERSION:-0.1.4}
 if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]?)(\.(0|[1-9][0-9]?)){2}$'; then
     echo "CIA_VERSION must be a major.minor.micro version." >&2
     exit 1
