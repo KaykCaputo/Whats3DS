@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS ui_pin_sync (account TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ui_pin_overrides (account TEXT NOT NULL,jid TEXT NOT NULL,pinned INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,jid));
 CREATE TABLE IF NOT EXISTS ui_opened_photos (account TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(account,id));
 CREATE TABLE IF NOT EXISTS ui_receipts (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(account,jid,id));
+CREATE INDEX IF NOT EXISTS ui_positive_history_pins ON ui_history_pins(account,jid) WHERE pin>0;
+CREATE INDEX IF NOT EXISTS ui_positive_pin_overrides ON ui_pin_overrides(account,jid) WHERE pinned;
+CREATE INDEX IF NOT EXISTS ui_positive_chat_settings ON whatsmeow_chat_settings(our_jid,chat_jid) WHERE pinned;
 CREATE INDEX IF NOT EXISTS ui_chats_order ON ui_chats(account,updated DESC,jid);`
 
 type Store struct {
@@ -122,6 +125,23 @@ func (s Store) UpdateChat(ctx context.Context, q Execer, jid string, stamp int64
 	return err
 }
 
+// A page can only contain a pinned chat or one of the first offset+3 recent
+// matches. Resolve contact names, overrides and message previews for those
+// candidates, including phone-number aliases of pinned LIDs.
+const chatCandidates = `WITH recent AS (
+ SELECT jid FROM ui_chats WHERE account=?1 AND updated>0
+ AND (?2=0 OR (?3=1 AND unread>0) OR (?4=2 AND jid LIKE '%@g.us'))
+ ORDER BY updated DESC,jid LIMIT (3+?5)
+), pin_sources(jid) AS (
+ SELECT jid FROM ui_history_pins WHERE account=?1 AND pin>0
+ UNION ALL SELECT jid FROM ui_pin_overrides WHERE account=?1 AND pinned
+ UNION ALL SELECT chat_jid FROM whatsmeow_chat_settings WHERE our_jid=?1 AND pinned
+), candidates(jid) AS (
+ SELECT jid FROM recent UNION SELECT jid FROM pin_sources
+ UNION SELECT l.pn||'@s.whatsapp.net' FROM pin_sources p
+ JOIN whatsmeow_lid_map l ON p.jid LIKE '%@lid' AND l.lid=substr(p.jid,1,instr(p.jid,'@')-1)
+) `
+
 func (s Store) Chats(ctx context.Context, offset, filter int, search string) ([]Chat, error) {
 	query := `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),NULLIF(p.first_name,''),NULLIF(a.first_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),NULLIF(c.name,''),'') AS display_name,c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE((SELECT o.pinned FROM ui_pin_overrides o WHERE o.account=c.account AND (o.jid=c.jid OR o.jid=l.lid||'@lid') ORDER BY o.stamp DESC LIMIT 1),COALESCE(pa.pinned,0) OR COALESCE(pp.pinned,0) OR COALESCE(h.pin,0)>0,0) AS is_pinned FROM ui_chats c
 LEFT JOIN whatsmeow_lid_map l ON l.pn=substr(c.jid,1,instr(c.jid,'@')-1) AND c.jid LIKE '%@s.whatsapp.net'
@@ -132,7 +152,10 @@ LEFT JOIN whatsmeow_chat_settings pa ON pa.our_jid=c.account AND pa.chat_jid=l.l
 LEFT JOIN ui_history_pins h ON h.account=c.account AND h.jid=c.jid
 WHERE c.account=?1 AND (c.updated>0 OR is_pinned) AND (?2=0 OR (?3=1 AND c.unread>0) OR (?4=2 AND c.jid LIKE '%@g.us')) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN COALESCE(h.pin,0) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT 3 OFFSET ?5`
 	args := []any{s.Account, filter, filter, filter, offset}
-	if search != "" {
+	if search == "" {
+		query = chatCandidates + strings.Replace(query, "FROM ui_chats c",
+			"FROM candidates k CROSS JOIN ui_chats c ON c.account=?1 AND c.jid=k.jid", 1)
+	} else {
 		query = strings.Replace(query, " AND (c.updated>0 OR is_pinned)", "", 1)
 		// Include synced address-book entries even when they have no message history.
 		query = strings.Replace(query, "FROM ui_chats c", `FROM (
