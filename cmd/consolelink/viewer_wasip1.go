@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 	"unsafe"
 
 	"whats3ds/internal/inbox"
@@ -44,17 +45,26 @@ type viewerResult struct {
 }
 
 type photoViewer struct {
-	target inbox.MediaKey
-	ctx    context.Context
-	cancel context.CancelFunc
-	queued bool
-	status string
+	target       inbox.MediaKey
+	ctx          context.Context
+	cancel       context.CancelFunc
+	queued       bool
+	previewShown bool
+	finished     bool
+	status       string
 }
 
-func (v *photoViewer) open(parent context.Context, key inbox.MediaKey) {
-	v.ctx, v.cancel = context.WithCancel(parent)
+func (v *photoViewer) open(parent context.Context, key inbox.MediaKey, preview []byte) {
+	v.ctx, v.cancel = context.WithTimeout(parent, 25*time.Second)
 	v.target = key
 	v.status = "Loading photo..."
+	if image, err := inbox.ViewerFromPreview(preview); err == nil {
+		v.previewShown = nativeViewer(unsafe.SliceData(image.Pixels), uint32(len(image.Pixels)), uint32(image.Width), uint32(image.Height)) != 0
+		clear(image.Pixels)
+		if v.previewShown {
+			v.status = "Preview. Loading original..."
+		}
+	}
 }
 
 func (v *photoViewer) close() {
@@ -72,7 +82,16 @@ func (v *photoViewer) receive(result viewerResult) {
 	if v.ctx != result.ctx {
 		return
 	}
+	v.finished = true
 	if result.err != nil || len(pixels) == 0 {
+		if v.previewShown {
+			v.status = "Preview only. Original unavailable."
+			return
+		}
+		if errors.Is(result.err, context.DeadlineExceeded) {
+			v.status = "Photo timed out. Try again."
+			return
+		}
 		v.status = "No original or preview available"
 		return
 	}

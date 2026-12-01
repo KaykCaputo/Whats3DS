@@ -428,18 +428,22 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				onceJobs <- [2]string{selected, onceTarget}
 				oncePending = true
 			} else if imageTarget.ID != "" {
-				viewer.open(ctx, imageTarget)
+				preview, _ := s.CachedPreview(ctx, imageTarget)
+				viewer.open(ctx, imageTarget, preview)
 				if cancelMedia != nil {
 					cancelMedia()
 				}
 			}
 			viewDirty = true
 		}
-		if viewer.ctx != nil && !viewer.queued {
+		if viewer.ctx != nil && !viewer.finished && viewer.ctx.Err() != nil {
+			viewer.receive(viewerResult{ctx: viewer.ctx, err: viewer.ctx.Err()})
+			viewDirty = true
+		}
+		if viewer.ctx != nil && !viewer.finished && !viewer.queued {
 			select {
 			case viewerJobs <- viewerRequest{viewer.ctx, viewer.target}:
 				viewer.queued = true
-				viewer.status = "Loading photo..."
 				viewDirty = true
 			default:
 			}
@@ -763,7 +767,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 								slot++
 								entry.PreviewSlot = slot
 							}
-						} else if pictureCandidate.ID == "" && now.Unix()-m.Media.Checked >= 3600 {
+						} else if pictureCandidate.ID == "" && m.Media.PreviewDue(now.Unix()) {
 							pictureCandidate = mediaKey
 						}
 					}

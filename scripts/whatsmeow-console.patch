@@ -193,7 +193,7 @@
  func (cli *Client) handleAppStateSyncKeyShare(ctx context.Context, keys *waE2E.AppStateSyncKeyShare) {
 --- a/download.go
 +++ b/download.go
-@@ -384,14 +384,39 @@
+@@ -384,14 +384,43 @@
  	return resp, nil
  }
  
@@ -208,7 +208,11 @@
 -	_ = resp.Body.Close()
 -	return data, err
 +	defer resp.Body.Close()
-+	if limit, ok := ctx.Value(historyDownloadLimitKey{}).(int); ok {
++	limit, bounded := ctx.Value(historyDownloadLimitKey{}).(int)
++	if body, ok := resp.Body.(interface{ ConsoleBodyLimit() int }); ok {
++		limit, bounded = body.ConsoleBodyLimit(), true
++	}
++	if bounded {
 +		if resp.ContentLength > int64(limit) {
 +			return nil, fmt.Errorf("history sync exceeds console download limit")
 +		}

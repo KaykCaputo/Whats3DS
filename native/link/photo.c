@@ -42,7 +42,7 @@ U32 i3_ctr10_decodejpeg(wasmModuleInstance *i, U32 source, U32 length,
     decoder->mem->max_memory_to_use = 6L << 20;
     jpeg_mem_src(decoder, data, length);
     if (jpeg_read_header(decoder, TRUE) != JPEG_HEADER_OK ||
-        decoder->image_width > 3200 || decoder->image_height > 3200)
+        decoder->image_width > 8192 || decoder->image_height > 8192)
         goto done;
 
     decoder->out_color_space = JCS_EXT_RGBA;
@@ -54,18 +54,23 @@ U32 i3_ctr10_decodejpeg(wasmModuleInstance *i, U32 source, U32 length,
             decoder->output_height <= VIEWER_HEIGHT)
             break;
     }
-    if (decoder->output_width > 400 || decoder->output_height > 400 ||
+    if (decoder->output_width > 1024 || decoder->output_height > 1024 ||
         !jpeg_start_decompress(decoder))
         goto done;
 
     U32 width = decoder->output_width;
     U32 height = decoder->output_height;
+    if (width > VIEWER_WIDTH) {
+        height = (height * VIEWER_WIDTH + width / 2) / width;
+        if (!height) height = 1;
+        width = VIEWER_WIDTH;
+    }
     if (height > VIEWER_HEIGHT) {
         width = (width * VIEWER_HEIGHT + height / 2) / height;
         height = VIEWER_HEIGHT;
         if (!width) width = 1;
     }
-    unsigned char scanline[400 * 4];
+    unsigned char scanline[1024 * 4];
     U32 y = 0;
     while (decoder->output_scanline < decoder->output_height) {
         U32 row_number = decoder->output_scanline;

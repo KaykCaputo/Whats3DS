@@ -15,6 +15,15 @@ type Media struct {
 	Checked                       int64
 }
 
+// Older rows store the last check time. A negative value stores an explicit
+// retry deadline after a temporary download failure.
+func (m Media) PreviewDue(now int64) bool {
+	if m.Checked < 0 {
+		return now >= -m.Checked
+	}
+	return m.Checked == 0 || now-m.Checked >= 3600
+}
+
 func (s Store) SaveMedia(ctx context.Context, q Execer, key MediaKey, m Media) error {
 	if key.ID == "" || (len(m.Descriptor) == 0 && len(m.Embedded) == 0) {
 		return nil
