@@ -571,10 +571,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		backgroundReady := online && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
 		idle := backgroundReady && !importing
-		// All protocol and inbox writes use the same SQLite connection. Its
-		// change counter avoids rebuilding an unchanged view or rescanning
-		// aliases while idle. Throttle refreshes during bursts of writes.
-		version := totalChanges()
+		// Refresh after visible data commits. Protocol-only writes can arrive
+		// continuously during sync without changing the inbox.
+		version := inboxRevision()
 		if backgroundReady && !pinsSynced && !pinSyncPending && !repairPending && !avatarPending && !mediaPending && !now.Before(pinRetryAt) {
 			syncNow <- false
 			pinSyncPending = true

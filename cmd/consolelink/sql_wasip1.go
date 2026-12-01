@@ -48,8 +48,8 @@ func colbytes(s, i, kind int32, data *byte, n uint32) int32
 //go:wasmimport ctr changes
 func changes() int32
 
-//go:wasmimport ctr totalchanges
-func totalChanges() uint64
+//go:wasmimport ctr inboxrev
+func inboxRevision() uint64
 
 //go:wasmimport ctr lastid
 func lastid() int64

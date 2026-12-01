@@ -11,6 +11,29 @@
 // connection.
 static sqlite3 *db;
 static bool checked_stale_lock;
+static U64 inbox_revision;
+static bool inbox_dirty;
+
+// The inbox reads these three protocol tables directly. Signal keys and
+// session writes do not change anything on either screen.
+static void track_inbox_write(void *ctx, int op, const char *schema,
+                              const char *table, sqlite3_int64 row) {
+    if (!strncmp(table, "ui_", 3) || !strcmp(table, "whatsmeow_lid_map") ||
+        !strcmp(table, "whatsmeow_contacts") || !strcmp(table, "whatsmeow_chat_settings"))
+        inbox_dirty = true;
+}
+
+static int commit_inbox_writes(void *ctx) {
+    if (inbox_dirty)
+        ++inbox_revision;
+    inbox_dirty = false;
+    return 0;
+}
+
+static void discard_inbox_writes(void *ctx) {
+    inbox_dirty = false;
+}
+
 static sqlite3_stmt *statements[16];
 
 static void log_storage_error(const char *operation, int rc) {
@@ -80,7 +103,13 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
                           "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
                           "PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-512;",
                           NULL, NULL, NULL);
-    if (rc != SQLITE_OK) {
+    if (rc == SQLITE_OK) {
+        inbox_dirty = false;
+        ++inbox_revision;
+        sqlite3_update_hook(db, track_inbox_write, NULL);
+        sqlite3_commit_hook(db, commit_inbox_writes, NULL);
+        sqlite3_rollback_hook(db, discard_inbox_writes, NULL);
+    } else {
         log_storage_error("open", rc);
         sqlite3_close(db);
         db = NULL;
@@ -181,8 +210,8 @@ U32 i3_ctr8_colbytes(wasmModuleInstance *i, U32 id, U32 col, U32 kind, U32 ptr,
     return n;
 }
 U32 i3_ctr7_changes(wasmModuleInstance *i) { return sqlite3_changes(db); }
-U64 i3_ctr12_totalchanges(wasmModuleInstance *i) {
-    return sqlite3_total_changes64(db);
+U64 i3_ctr8_inboxrev(wasmModuleInstance *i) {
+    return inbox_revision;
 }
 U64 i3_ctr6_lastid(wasmModuleInstance *i) {
     return sqlite3_last_insert_rowid(db);
