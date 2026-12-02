@@ -22,17 +22,19 @@ const historyPageSize = 24
 // One automatic request can be in flight. Unsolicited history is imported by
 // the protocol's single history worker before the next page is requested.
 type historyFeed struct {
-	importing   atomic.Bool
-	budget      chan struct{}
-	finished    chan error
-	chat        string
-	anchor      inbox.Message
-	waiting     bool
-	response    bool
-	responseErr error
-	exhausted   bool
-	next        time.Time
-	deadline    time.Time
+	importing     atomic.Bool
+	budget        chan struct{}
+	finished      chan error
+	chat          string
+	anchor        inbox.Message
+	waiting       bool
+	response      bool
+	responseErr   error
+	exhausted     bool
+	retryDelay    time.Duration
+	requestedChat string
+	next          time.Time
+	deadline      time.Time
 }
 
 func (h *historyFeed) attach(c *whatsmeow.Client) {
@@ -103,22 +105,31 @@ func requestHistory(ctx context.Context, c *whatsmeow.Client, s inbox.Store, cha
 	return historyRequest{chat, anchor, err}
 }
 
+func (h *historyFeed) retry(now time.Time) {
+	h.waiting = false
+	h.retryDelay = min(time.Minute, max(4*time.Second, 2*h.retryDelay))
+	h.next = now.Add(h.retryDelay)
+}
+
 func (h *historyFeed) step(ctx context.Context, s inbox.Store, now time.Time, chat string, online, manual bool, requests chan<- string, sent <-chan historyRequest) string {
 	if h.chat != chat {
-		h.chat, h.exhausted, h.next = chat, false, now.Add(4*time.Second)
+		h.chat, h.exhausted, h.next, h.retryDelay = chat, false, now.Add(4*time.Second), 0
 	}
 	if manual {
-		h.exhausted, h.next = false, now
+		h.exhausted, h.next, h.retryDelay = false, now, 0
 	}
 	select {
 	case result := <-sent:
-		if result.err != nil || result.chat != h.chat {
-			h.waiting, h.exhausted = false, result.chat == h.chat
+		if result.chat != h.chat {
+			h.waiting = false
+		} else if result.err != nil {
+			h.retry(now)
 			if manual && errors.Is(result.err, sql.ErrNoRows) {
 				return "Waiting for the first message"
 			}
 		} else {
 			h.anchor = result.anchor
+			h.deadline = now.Add(40 * time.Second)
 		}
 	default:
 	}
@@ -130,19 +141,28 @@ func (h *historyFeed) step(ctx context.Context, s inbox.Store, now time.Time, ch
 	default:
 	}
 	if h.waiting && h.response && h.anchor.ID != "" {
-		oldest, dbErr := s.OldestMessage(ctx, h.chat)
-		advanced := dbErr == nil && (oldest.Stamp < h.anchor.Stamp ||
-			oldest.Stamp == h.anchor.Stamp && oldest.ID < h.anchor.ID)
-		h.waiting, h.exhausted = false, h.responseErr != nil || !advanced
-		h.next = now.Add(2 * time.Second)
+		if h.requestedChat != h.chat {
+			h.waiting = false
+		} else {
+			oldest, dbErr := s.OldestMessage(ctx, h.chat)
+			advanced := dbErr == nil && (oldest.Stamp < h.anchor.Stamp ||
+				oldest.Stamp == h.anchor.Stamp && oldest.ID < h.anchor.ID)
+			if h.responseErr != nil || dbErr != nil {
+				h.retry(now)
+			} else {
+				h.waiting, h.exhausted, h.retryDelay = false, !advanced, 0
+				h.next = now.Add(2 * time.Second)
+			}
+		}
 	}
 
-	if h.waiting && now.After(h.deadline) {
-		h.waiting, h.exhausted = false, true
+	if h.waiting && !h.deadline.IsZero() && now.After(h.deadline) {
+		h.retry(now)
 	}
 	if online && chat != "" && !h.waiting && !h.exhausted && !h.importing.Load() && !now.Before(h.next) {
 		requests <- chat
-		h.waiting, h.response, h.anchor, h.deadline = true, false, inbox.Message{}, now.Add(40*time.Second)
+		h.waiting, h.response, h.anchor, h.deadline = true, false, inbox.Message{}, time.Time{}
+		h.requestedChat = chat
 	}
 	if h.waiting {
 		return "Loading older messages..."

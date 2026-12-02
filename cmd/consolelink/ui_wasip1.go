@@ -311,6 +311,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		if online != wasOnline {
 			viewDirty = true
 			if online {
+				feed.exhausted, feed.retryDelay = false, 0
 				backgroundAt = now.Add(30 * time.Second)
 				reconcileAt = backgroundAt
 				maintenanceAt = backgroundAt
