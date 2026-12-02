@@ -109,7 +109,14 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 		switch e := event.(type) {
 		case *events.Message:
 			once.Remember(e)
-			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
+			// Keep the decrypted event alive for a retry if storage is briefly busy.
+			for attempt := 0; attempt < 2; attempt++ {
+				err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
+				if err == nil || ctx.Err() != nil || attempt == 1 {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 		case *events.HistorySync:
 			if e.Data == nil {
 				return true
@@ -333,9 +340,12 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 		if err != nil && ctx.Err() == nil {
 			report(fmt.Errorf("inbox storage: %w", err))
 		}
-		// A failed history commit must leave the remote blob available for retry.
-		_, history := event.(*events.HistorySync)
-		return !history || err == nil
+		switch event.(type) {
+		case *events.HistorySync, *events.Message:
+			return err == nil
+		default:
+			return true
+		}
 	})
 }
 func transaction(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
