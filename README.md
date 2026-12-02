@@ -14,7 +14,7 @@ To install or update from the HOME Menu on a console with custom firmware and FB
 
 This QR code always installs the latest stable release.
 
-![FBI installation QR code](assets/whats3ds-fbi-qr.png)
+<a href="assets/whats3ds-fbi-qr.png"><img src="assets/whats3ds-fbi-qr.png" alt="FBI installation QR code" width="341"></a>
 
 [Download the latest CIA](https://github.com/KaykCaputo/Whats3DS/releases/latest/download/whats3ds.cia)
 
