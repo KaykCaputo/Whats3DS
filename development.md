@@ -1,0 +1,28 @@
+# Working on Whats3DS
+
+Whats3DS targets the original 3DS and 3DS XL. The chat screen is native C, while the WhatsApp session runs in Go. If you're changing how something feels to use, start with the original 3DS profile in Azahar.
+
+## Build and run
+
+The local scripts are written for Linux. You'll need Go 1.26, Docker, Git, Make, CMake, a C compiler, Python 3, `patch`, and `flock`. Docker supplies devkitARM and the 3DS libraries. The first build takes a while because it also builds the WebAssembly translator.
+
+```sh
+make build    # Build build/whats3ds.3dsx for the Homebrew Launcher
+make run      # Build and launch it with the Azahar Flatpak
+make cia      # Also build build/whats3ds.cia for the HOME Menu
+```
+
+The launcher expects the `org.azahar_emu.Azahar` Flatpak. It keeps its SD card and settings in `build/azahar-old/`, so you can reopen the same session between builds. On Linux x86-64, CIA packaging uses `curl` and `unzip` to fetch makerom on the first run.
+
+## Find your way around
+
+- `native/main.c` draws both screens and handles touch and button input.
+- `cmd/consolelink/` connects the UI to the session and schedules history and media work.
+- `internal/whatsapp/` handles Whatsmeow events and downloads. `internal/inbox/` stores the conversations and prepares the data shown on screen.
+- `native/link/` handles the console side of SQLite, TLS, and photo decoding. Changes to Whatsmeow itself go in `scripts/whatsmeow-console.patch`. The build applies it to a fresh dependency copy.
+
+## Check your change
+
+For a chat UI change, open a conversation, try the action you changed, then switch chats and come back. For sync work, mention whether you tested pairing a new device or restoring a saved session. For memory issues or HOME Menu behavior, a result from an original 3DS is especially helpful.
+
+If the app crashes, copy `/3ds/whats3ds/runtime.log` from the SD card before relaunching. In a pull request, tell us what you tried, where you tried it, and what happened. Blur contact details in screenshots.
