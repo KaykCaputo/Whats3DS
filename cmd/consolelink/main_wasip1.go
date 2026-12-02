@@ -98,6 +98,7 @@ func (s *socket) transfer(b []byte, writeLimit time.Time) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	delay := time.Millisecond
 	for {
 		s.mu.Lock()
 		if s.closed {
@@ -128,7 +129,8 @@ func (s *socket) transfer(b []byte, writeLimit time.Time) (int, error) {
 		case n == 0:
 			return 0, io.EOF
 		case n == -2:
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(delay)
+			delay = min(10*time.Millisecond, delay*2)
 		default:
 			return 0, errors.New("console TLS socket failed")
 		}

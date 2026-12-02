@@ -41,6 +41,7 @@ static bool perform_transfer(Dial *dial, Transfer *io, bool write) {
     io->count = 0;
     io->result = write ? curl_easy_send(dial->connection, io->data, io->length, &io->count)
                        : curl_easy_recv(dial->connection, io->data, io->length, &io->count);
+    if (io->result == CURLE_AGAIN) return false;
     atomic_store(&io->state, IO_DONE);
     return true;
 }
@@ -174,7 +175,7 @@ static U32 transfer(wasmModuleInstance *i, U32 id, U32 ptr, U32 len,
     Transfer *io = write ? &dial->write : &dial->read;
     switch (atomic_load(&io->state)) {
     case IO_IDLE:
-        io->length = len;
+        io->length = write ? len : TLS_CHUNK;
         io->offset = 0;
         if (write) memcpy(io->data, link_buffer(i, ptr, len), len);
         atomic_store(&io->state, IO_PENDING);
@@ -189,7 +190,6 @@ static U32 transfer(wasmModuleInstance *i, U32 id, U32 ptr, U32 len,
     if (io->result != CURLE_OK) {
         CURLcode rc = io->result;
         atomic_store(&io->state, IO_IDLE);
-        if (rc == CURLE_AGAIN) return -2;
         link_diagnostic("TLS %s failed: slot=%u curl=%d\n", write ? "write" : "read", id, (int)rc);
         return -1;
     }
@@ -198,7 +198,10 @@ static U32 transfer(wasmModuleInstance *i, U32 id, U32 ptr, U32 len,
     if (count > len) count = len;
     if (!write && count) memcpy(link_buffer(i, ptr, count), io->data + io->offset, count);
     io->offset += count;
-    if (io->offset == io->count) atomic_store(&io->state, IO_IDLE);
+    if (io->offset == io->count) {
+        io->offset = 0;
+        atomic_store(&io->state, !write && count ? IO_PENDING : IO_IDLE);
+    }
     if (!count) link_diagnostic("TLS %s returned zero: slot=%u\n", write ? "write" : "read", id);
     return count;
 }
