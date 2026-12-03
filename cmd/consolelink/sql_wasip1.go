@@ -93,6 +93,11 @@ func (c connection) Begin() (driver.Tx, error) {
 }
 func (t transaction) Commit() error {
 	_, err := t.c.ExecContext(context.Background(), "COMMIT", nil)
+	if err != nil {
+		// database/sql considers the Tx finished even if SQLite kept it open.
+		// SQLite may already have rolled back after an allocation failure.
+		_, _ = t.c.ExecContext(context.Background(), "ROLLBACK", nil)
+	}
 	return err
 }
 func (t transaction) Rollback() error {
