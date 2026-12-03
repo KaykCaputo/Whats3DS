@@ -11,11 +11,13 @@ import (
 	"os"
 	"runtime/metrics"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"whats3ds/internal/inbox"
 	"whats3ds/internal/whatsapp"
@@ -54,6 +56,16 @@ func chatTime(stamp int64) string {
 func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s inbox.Store, once *whatsapp.OncePhotos, feed *historyFeed, reports chan error) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	var missedHeartbeat atomic.Bool
+	healthHandler := c.AddEventHandler(func(event any) {
+		switch event.(type) {
+		case *events.KeepAliveTimeout:
+			missedHeartbeat.Store(true)
+		case *events.Connected, *events.Disconnected, *events.KeepAliveRestored:
+			missedHeartbeat.Store(false)
+		}
+	})
+	defer c.RemoveEventHandler(healthHandler)
 	jobs := make(chan string, 1)
 	type mediaJob struct {
 		key inbox.MediaKey
@@ -281,7 +293,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var onceUntil time.Time
 	var oncePending bool
 	composing := false
-	wasOnline, wasImporting := false, false
+	wasOnline, wasImporting, wasStale := false, false, false
 	for ctx.Err() == nil {
 		key := input()
 		ack := key != 0 && key != 512
@@ -313,6 +325,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			return errors.New("Device unlinked; restart to pair again")
 		}
 		online := c.IsConnected() && c.IsLoggedIn()
+		stale := online && missedHeartbeat.Load()
+		if wasStale != stale {
+			wasStale, viewDirty = stale, true
+		}
 		if online != wasOnline {
 			viewDirty = true
 			if online {
@@ -666,7 +682,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				view.Status = historyStatus
 			}
 			if view.Status == "" {
-				if online && importing {
+				if stale {
+					view.Status = "Waiting for network..."
+				} else if online && importing {
 					view.Status = "Syncing conversations..."
 				} else if online && len(chats) == 0 {
 					view.Status = "Waiting for conversations..."

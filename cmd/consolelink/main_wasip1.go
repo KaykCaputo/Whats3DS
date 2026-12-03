@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/skip2/go-qrcode"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 
@@ -244,6 +245,8 @@ func run() error {
 		}
 		return nil
 	}}
+	// Allow two missed heartbeat intervals before treating the socket as stale.
+	whatsmeow.KeepAliveMaxFailTime = 75 * time.Second
 	client := whatsapp.NewClient(device, httpClient)
 	client.SynchronousAck = true
 	client.BackgroundEventCtx = ctx
