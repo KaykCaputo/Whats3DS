@@ -29,6 +29,9 @@ jobs:
             make build
           fi
           test -s build/whats3ds.3dsx
+      - name: Run tests
+        shell: bash
+        run: make test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: whats3ds
