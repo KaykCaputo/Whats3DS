@@ -140,7 +140,7 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 		if message != nil {
 			if err = proto.Unmarshal(m.Descriptor, message); err == nil && message.GetFileLength() > 0 && message.GetFileLength() <= uint64(limit) {
 				var data []byte
-				data, err = c.Download(context.WithValue(ctx, mediaBudgetKey{}, limit), message)
+				data, err = c.Download(context.WithValue(ctx, mediaBudgetKey{}, int(message.GetFileLength())), message)
 				if err != nil && !errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) && !errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
 					checked = -time.Now().Add(30 * time.Second).Unix()
 				}
@@ -203,7 +203,7 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 }
 
 func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.MediaKey, photo *waE2E.ImageMessage, outgoing bool, downloadLimit, pixelLimit int, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
-	ctx = context.WithValue(ctx, mediaBudgetKey{}, downloadLimit)
+	ctx = context.WithValue(ctx, mediaBudgetKey{}, int(photo.GetFileLength()))
 	data, err := c.Download(ctx, photo)
 	if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
 		if path := renewedPhotoPath(ctx, c, key, photo.GetMediaKey(), outgoing); path != "" {

@@ -149,7 +149,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			case request := <-onceJobs:
 				work, stop := context.WithTimeout(ctx, 20*time.Second)
-				preview, err := once.Open(work, c, s, request[1])
+				var preview []byte
+				err := feed.withBudget(work, 20*time.Second, func(work context.Context) error {
+					var err error
+					preview, err = once.Open(work, c, s, request[1])
+					return err
+				})
 				stop()
 				select {
 				case onceDone <- onceResult{request[0], request[1], preview, err}:

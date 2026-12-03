@@ -70,7 +70,7 @@ func (o *OncePhotos) Open(ctx context.Context, c *whatsmeow.Client, s inbox.Stor
 	if used, err := s.OnceOpened(ctx, id); err != nil || used {
 		return nil, errors.New("view-once photo already opened or unavailable")
 	}
-	data, err := c.Download(context.WithValue(ctx, mediaBudgetKey{}, mediaMax), p.image)
+	data, err := c.Download(context.WithValue(ctx, mediaBudgetKey{}, int(p.image.GetFileLength())), p.image)
 	if err != nil {
 		return nil, err
 	}

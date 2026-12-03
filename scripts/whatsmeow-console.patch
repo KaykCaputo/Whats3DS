@@ -75,7 +75,7 @@
  				err = cli.DeleteMedia(ctx, MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle())
  				if err != nil {
  					cli.Log.Warnf("Failed to delete history sync media from server: %v", err)
-@@ -785,47 +790,78 @@
+@@ -785,47 +790,81 @@
  // You only need to call this manually if you set [Client.ManualHistorySyncDownload] to true.
  // By default, whatsmeow will call this automatically and dispatch an [events.HistorySync] with the parsed data.
  func (cli *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.HistorySyncNotification, synchronousStorage bool) (*waHistorySync.HistorySync, error) {
@@ -110,6 +110,9 @@
 +	}
 +	if data == nil {
 +		var err error
++		if size := notif.GetFileLength(); size > 0 {
++			compressedLimit = int(size)
++		}
 +		ctx = context.WithValue(ctx, historyDownloadLimitKey{}, compressedLimit+64)
 +		data, err = cli.Download(ctx, notif)
 +		if err != nil {
@@ -193,7 +196,7 @@
  func (cli *Client) handleAppStateSyncKeyShare(ctx context.Context, keys *waE2E.AppStateSyncKeyShare) {
 --- a/download.go
 +++ b/download.go
-@@ -384,14 +384,43 @@
+@@ -384,14 +384,49 @@
  	return resp, nil
  }
  
@@ -230,11 +233,17 @@
 +			}
 +			return data, nil
 +		}
-+		data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
-+		if len(data) > limit {
++		// Chunked responses have no Content-Length. Read into one bounded
++		// allocation instead of retaining old buffers while growing a slice.
++		data := make([]byte, limit+1)
++		n, err := io.ReadFull(resp.Body, data)
++		if n > limit {
 +			return nil, fmt.Errorf("history sync exceeds console download limit")
 +		}
-+		return data, err
++		if err == io.EOF || err == io.ErrUnexpectedEOF {
++			return data[:n], nil
++		}
++		return nil, err
 +	}
 +	return io.ReadAll(resp.Body)
  }
