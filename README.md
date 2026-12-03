@@ -30,3 +30,7 @@ To build locally, run `make build` with Go 1.26 and Docker. The file is saved to
 Run `make cia` to also build `build/whats3ds.cia`.
 
 To disconnect, open **⋮ → Settings → Unlink device**.
+
+## Disclosure
+
+Bans seem rare, but the risk is not zero. WhatsApp warns that linking an account to an unofficial client can lead to a temporary or permanent ban. Use Whats3DS at your own risk. [WhatsApp Help Center](https://faq.whatsapp.com/378279804439436/)
