@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 	"unsafe"
 
 	"whats3ds/internal/inbox"
@@ -55,14 +54,14 @@ type photoViewer struct {
 }
 
 func (v *photoViewer) open(parent context.Context, key inbox.MediaKey, preview []byte) {
-	v.ctx, v.cancel = context.WithTimeout(parent, 25*time.Second)
+	v.ctx, v.cancel = context.WithCancel(parent)
 	v.target = key
 	v.status = "Loading photo..."
 	if image, err := inbox.ViewerFromPreview(preview); err == nil {
 		v.previewShown = nativeViewer(unsafe.SliceData(image.Pixels), uint32(len(image.Pixels)), uint32(image.Width), uint32(image.Height)) != 0
 		clear(image.Pixels)
 		if v.previewShown {
-			v.status = "Preview. Loading original..."
+			v.status = "Preview. Waiting for original..."
 		}
 	}
 }

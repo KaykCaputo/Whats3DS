@@ -125,12 +125,13 @@ func ViewerFromPreview(data []byte) (ViewerImage, error) {
 	return ViewerImage{}, errors.New("no usable photo preview")
 }
 
-func (s Store) ImageDescriptor(ctx context.Context, key MediaKey) ([]byte, bool, error) {
+func (s Store) ImageDescriptor(ctx context.Context, key MediaKey) ([]byte, bool, string, error) {
 	var descriptor []byte
 	var outgoing bool
-	err := s.DB.QueryRowContext(ctx, `SELECT p.descriptor,m.outgoing FROM ui_media p
+	var sender string
+	err := s.DB.QueryRowContext(ctx, `SELECT p.descriptor,m.outgoing,COALESCE(m.sender_jid,'') FROM ui_media p
 JOIN ui_messages m ON (m.account,m.jid,m.id)=(p.account,p.jid,p.id)
 WHERE p.account=? AND p.jid=? AND p.id=? AND p.kind=1`,
-		s.Account, key.JID, key.ID).Scan(&descriptor, &outgoing)
-	return descriptor, outgoing, err
+		s.Account, key.JID, key.ID).Scan(&descriptor, &outgoing, &sender)
+	return descriptor, outgoing, sender, err
 }

@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -164,7 +165,7 @@ var ErrNoPhoto = errors.New("no original or preview available")
 // OpenPhoto only reads the media record. Original and fallback pixels are
 // released with the viewer and are never written back to the database.
 func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, lowMemory bool, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
-	descriptor, outgoing, err := s.ImageDescriptor(ctx, key)
+	descriptor, outgoing, sender, err := s.ImageDescriptor(ctx, key)
 	downloadLimit, pixelLimit := fullPhotoMax, 2*1024*1024
 	if lowMemory {
 		pixelLimit = 640 * 640
@@ -175,10 +176,8 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 			return inbox.ViewerImage{}, ErrNoPhoto
 		}
 		if c != nil && c.IsConnected() && c.IsLoggedIn() &&
-			photo.GetDirectPath() != "" && photo.GetFileLength() > 0 && photo.GetFileLength() <= uint64(downloadLimit) {
-			work, stop := context.WithTimeout(ctx, 18*time.Second)
-			image, err := downloadViewerPhoto(work, c, key, &photo, outgoing, downloadLimit, pixelLimit, decode)
-			stop()
+			photo.GetFileLength() > 0 && photo.GetFileLength() <= uint64(downloadLimit) {
+			image, err := downloadViewerPhoto(ctx, c, key, &photo, outgoing, sender, pixelLimit, decode)
 			if err == nil {
 				return image, nil
 			}
@@ -202,30 +201,44 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 	return inbox.ViewerImage{}, ErrNoPhoto
 }
 
-func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.MediaKey, photo *waE2E.ImageMessage, outgoing bool, downloadLimit, pixelLimit int, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
+func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.MediaKey, photo *waE2E.ImageMessage, outgoing bool, sender string, pixelLimit int, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
 	ctx = context.WithValue(ctx, mediaBudgetKey{}, int(photo.GetFileLength()))
 	data, err := c.Download(ctx, photo)
-	if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
-		if path := renewedPhotoPath(ctx, c, key, photo.GetMediaKey(), outgoing); path != "" {
+	if errors.Is(err, whatsmeow.ErrNoURLPresent) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+		if path := renewedPhotoPath(ctx, c, key, photo.GetMediaKey(), outgoing, sender); path != "" {
 			photo.DirectPath = &path
 			data, err = c.Download(ctx, photo)
 		}
 	}
 	if err != nil {
+		fmt.Printf("Original photo download failed: timeout=%t\n", errors.Is(err, context.DeadlineExceeded))
 		return inbox.ViewerImage{}, err
 	}
 	defer clear(data)
-	return decode(ctx, data, pixelLimit)
+	image, err := decode(ctx, data, pixelLimit)
+	if err != nil {
+		fmt.Println("Original photo decode failed")
+	}
+	return image, err
 }
 
-// Direct chats have the information needed for an authenticated retry in the
-// inbox already. Group retry requires the sender JID, which older rows omit.
-func renewedPhotoPath(parent context.Context, c *whatsmeow.Client, key inbox.MediaKey, mediaKey []byte, outgoing bool) string {
+// Group retries need the original participant as well as the chat.
+func renewedPhotoPath(parent context.Context, c *whatsmeow.Client, key inbox.MediaKey, mediaKey []byte, outgoing bool, sender string) string {
 	chat, err := types.ParseJID(key.JID)
-	if err != nil || (chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer) || len(mediaKey) != 32 {
+	if err != nil || !supported(chat) || len(mediaKey) != 32 {
 		return ""
 	}
-	ctx, stop := context.WithTimeout(parent, 6*time.Second)
+	source := types.MessageSource{Chat: chat, IsFromMe: outgoing, IsGroup: chat.Server == types.GroupServer}
+	if source.IsGroup {
+		source.Sender, err = types.ParseJID(sender)
+		if outgoing && c.Store.ID != nil {
+			source.Sender = c.Store.ID.ToNonAD()
+		}
+		if source.Sender.IsEmpty() || !supported(source.Sender) {
+			return ""
+		}
+	}
+	ctx, stop := context.WithTimeout(parent, 20*time.Second)
 	defer stop()
 	reply := make(chan *events.MediaRetry, 1)
 	handler := c.AddEventHandler(func(raw any) {
@@ -237,7 +250,7 @@ func renewedPhotoPath(parent context.Context, c *whatsmeow.Client, key inbox.Med
 		}
 	})
 	defer c.RemoveEventHandler(handler)
-	info := &types.MessageInfo{ID: key.ID, MessageSource: types.MessageSource{Chat: chat, IsFromMe: outgoing}}
+	info := &types.MessageInfo{ID: key.ID, MessageSource: source}
 	if err := c.SendMediaRetryReceipt(ctx, info, mediaKey); err != nil {
 		return ""
 	}

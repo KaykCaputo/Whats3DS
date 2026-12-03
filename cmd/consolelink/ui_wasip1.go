@@ -163,7 +163,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			case request := <-viewerJobs:
 				var image inbox.ViewerImage
-				err := feed.withBudget(request.ctx, 25*time.Second, func(work context.Context) error {
+				err := feed.withBudget(request.ctx, 75*time.Second, func(work context.Context) error {
 					var err error
 					image, err = whatsapp.OpenPhoto(work, c, s, request.key, lowMemory, decodeOriginalPhoto)
 					return err
