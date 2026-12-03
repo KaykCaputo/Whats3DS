@@ -96,8 +96,11 @@ func captureMedia(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.
 		if b := st.GetPngThumbnail(); len(b) <= embeddedMax {
 			m.Embedded = b
 		}
-		if !st.GetIsAnimated() && !st.GetIsLottie() && st.GetFileLength() > 0 && st.GetFileLength() <= mediaMax && st.GetWidth() <= 640 && st.GetHeight() <= 640 {
-			desc = st
+		if !st.GetIsLottie() && st.GetFileLength() > 0 && st.GetFileLength() <= mediaMax && st.GetWidth() <= 640 && st.GetHeight() <= 640 {
+			desc = &waE2E.StickerMessage{
+				DirectPath: st.DirectPath, FileLength: st.FileLength, MediaKey: st.MediaKey,
+				FileSHA256: st.FileSHA256, FileEncSHA256: st.FileEncSHA256,
+			}
 		}
 	}
 
@@ -146,7 +149,11 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 					checked = -time.Now().Add(30 * time.Second).Unix()
 				}
 				if err == nil && len(data) <= limit {
-					preview, err = inbox.Preview(data)
+					if m.Kind == 2 {
+						preview, err = inbox.StickerPreview(data)
+					} else {
+						preview, err = inbox.Preview(data)
+					}
 				}
 			}
 		}
