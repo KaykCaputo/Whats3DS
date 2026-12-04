@@ -1,56 +1,51 @@
 --- a/socket/framesocket.go
 +++ b/socket/framesocket.go
-@@ -109,7 +109,7 @@
- 		fs.cancel()
- 		return fmt.Errorf("%w: %w", ErrDialFailed, err)
- 	}
+@@ -12,0 +13 @@
++	"io"
+@@ -112 +113 @@
 -	conn.SetReadLimit(FrameMaxSize)
 +	conn.SetReadLimit(consoleFrameLimit + FrameLengthSize)
- 
- 	fs.conn.Store(conn)
- 
-@@ -165,7 +165,10 @@
- 	}
- }
- 
+@@ -168 +169,4 @@
 -func (fs *FrameSocket) processData(msg []byte) {
 +// Bound both WebSocket messages and individual WhatsApp frames for the 3DS.
 +const consoleFrameLimit = 2 << 20
 +
 +func (fs *FrameSocket) processData(msg []byte) error {
- 	for len(msg) > 0 {
- 		// This probably doesn't happen a lot (if at all), so the code is unoptimized
- 		if fs.partialHeader != nil {
-@@ -175,6 +178,9 @@
- 		if fs.incoming == nil {
- 			if len(msg) >= FrameLengthSize {
- 				length := (int(msg[0]) << 16) + (int(msg[1]) << 8) + int(msg[2])
+@@ -177,0 +182,3 @@
 +				if length > consoleFrameLimit {
 +					return fmt.Errorf("%w (received %d bytes, console limit %d)", ErrFrameTooLarge, length, consoleFrameLimit)
 +				}
- 				fs.incomingLength = length
- 				msg = msg[FrameLengthSize:]
- 				fs.receivedLength = len(msg)
-@@ -204,6 +210,7 @@
- 			}
- 		}
- 	}
+@@ -182 +189 @@
+-					fs.incoming = msg[:length]
++					fs.incoming = append([]byte{}, msg[:length]...)
+@@ -192 +199 @@
+-				fs.partialHeader = msg
++				fs.partialHeader = append([]byte{}, msg...)
+@@ -206,0 +214 @@
 +	return nil
- }
- 
- func (fs *FrameSocket) readPump(conn *websocket.Conn, ctx context.Context) {
-@@ -224,6 +231,11 @@
- 			fs.log.Warnf("Got unexpected websocket message type %d", msgType)
- 			continue
- 		}
+@@ -214,0 +223 @@
++	buf := make([]byte, 16<<10)
+@@ -216 +225 @@
+-		msgType, data, err := conn.Read(ctx)
++		msgType, reader, err := conn.Reader(ctx)
+@@ -227,3 +236,17 @@
 -		fs.processData(data)
 -	}
 -}
-+		if err = fs.processData(data); err != nil {
-+			// Noise authenticates sequential frames. Reconnect instead of
-+			// discarding encrypted bytes and continuing on this connection.
-+			fs.log.Warnf("Closing oversized receive frame: %v", err)
-+			return
++		for {
++			n, err := reader.Read(buf)
++			if n != 0 {
++				if frameErr := fs.processData(buf[:n]); frameErr != nil {
++					fs.log.Warnf("Closing oversized receive frame: %v", frameErr)
++					return
++				}
++			}
++			if err == io.EOF {
++				break
++			}
++			if err != nil {
++				return
++			}
 +		}
 +	}
 +}

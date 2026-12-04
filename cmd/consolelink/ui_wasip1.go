@@ -640,7 +640,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 		}
 		maintenanceDue := idle && !repairPending && !avatarPending && !mediaPending && !now.Before(maintenanceAt)
-		mediaRetryDue := !previewRetryAt.IsZero() && !now.Before(previewRetryAt) && !mediaPending && !avatarPending
+		mediaRetryDue := !previewRetryAt.IsZero() && !now.Before(previewRetryAt) && online && viewer.ctx == nil && !recovering && !pending && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && !oncePending
 		dbChanged := readVersion != version && !now.Before(nextRead)
 		if !composing && (!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue || mediaRetryDue) {
 			viewStarted := time.Now()
