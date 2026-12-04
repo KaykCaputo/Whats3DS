@@ -196,6 +196,13 @@
  func (cli *Client) handleAppStateSyncKeyShare(ctx context.Context, keys *waE2E.AppStateSyncKeyShare) {
 --- a/download.go
 +++ b/download.go
+@@ -276,1 +276,5 @@
+-		mediaURL := fmt.Sprintf("https://%s%s&hash=%s&mms-type=%s&__wa-mms=", host.Hostname, directPath, base64.URLEncoding.EncodeToString(encFileHash), mmsType)
++		separator := "?"
++		if strings.Contains(directPath, "?") {
++			separator = "&"
++		}
++		mediaURL := fmt.Sprintf("https://%s%s%shash=%s&mms-type=%s&__wa-mms=", host.Hostname, directPath, separator, base64.URLEncoding.EncodeToString(encFileHash), mmsType)
 @@ -384,14 +384,49 @@
  	return resp, nil
  }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -69,10 +70,6 @@ func (b *boundedMediaBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func previewDimensions(w, h uint32) bool {
-	return w <= 8192 && h <= 8192
-}
-
 func captureMedia(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message) error {
 	if e.IsViewOnce || e.IsEphemeral || e.Message == nil {
 		return nil
@@ -84,9 +81,9 @@ func captureMedia(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.
 		if b := im.GetJPEGThumbnail(); len(b) <= embeddedMax {
 			m.Embedded = b
 		}
-		if n := im.GetFileLength(); n > 0 && n <= fullPhotoMax && previewDimensions(im.GetWidth(), im.GetHeight()) {
+		if len(im.GetFileSHA256()) == 32 {
 			desc = &waE2E.ImageMessage{
-				DirectPath: im.DirectPath, FileLength: im.FileLength, MediaKey: im.MediaKey,
+				DirectPath: im.DirectPath, URL: im.URL, FileLength: im.FileLength, MediaKey: im.MediaKey,
 				FileSHA256: im.FileSHA256, FileEncSHA256: im.FileEncSHA256,
 			}
 		}
@@ -173,7 +170,7 @@ var ErrNoPhoto = errors.New("no original or preview available")
 // released with the viewer and are never written back to the database.
 func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, lowMemory bool, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
 	descriptor, outgoing, sender, err := s.ImageDescriptor(ctx, key)
-	downloadLimit, pixelLimit := fullPhotoMax, 2*1024*1024
+	pixelLimit := 2 * 1024 * 1024
 	if lowMemory {
 		pixelLimit = 640 * 640
 	}
@@ -182,8 +179,7 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 		if photo.GetViewOnce() {
 			return inbox.ViewerImage{}, ErrNoPhoto
 		}
-		if c != nil && c.IsConnected() && c.IsLoggedIn() &&
-			photo.GetFileLength() > 0 && photo.GetFileLength() <= uint64(downloadLimit) {
+		if c != nil && c.IsConnected() && c.IsLoggedIn() && photo.GetFileLength() <= fullPhotoMax {
 			image, err := downloadViewerPhoto(ctx, c, key, &photo, outgoing, sender, pixelLimit, decode)
 			if err == nil {
 				return image, nil
@@ -199,7 +195,7 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 			return image, nil
 		}
 		if len(media.Embedded) > 0 {
-			if image, err := inbox.DecodeViewer(ctx, media.Embedded, pixelLimit); err == nil {
+			if image, err := decode(ctx, media.Embedded, pixelLimit); err == nil {
 				image.Preview = true
 				return image, nil
 			}
@@ -209,7 +205,15 @@ func OpenPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbo
 }
 
 func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.MediaKey, photo *waE2E.ImageMessage, outgoing bool, sender string, pixelLimit int, decode func(context.Context, []byte, int) (inbox.ViewerImage, error)) (inbox.ViewerImage, error) {
-	ctx = context.WithValue(ctx, mediaBudgetKey{}, int(photo.GetFileLength()))
+	if photo.GetDirectPath() == "" {
+		if location, err := url.Parse(photo.GetURL()); err == nil && location.Scheme == "https" &&
+			strings.HasSuffix(location.Hostname(), ".whatsapp.net") && location.Path != "" {
+			photo.DirectPath = new(location.RequestURI())
+		}
+	}
+	// A download can exceed the length declared in the message after re-upload.
+	// Enforce the console cap on the actual response and verify WhatsApp's hashes.
+	ctx = context.WithValue(ctx, mediaBudgetKey{}, fullPhotoMax)
 	data, err := c.Download(ctx, photo)
 	if errors.Is(err, whatsmeow.ErrNoURLPresent) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
 		if path := renewedPhotoPath(ctx, c, key, photo.GetMediaKey(), outgoing, sender); path != "" {
@@ -218,10 +222,23 @@ func downloadViewerPhoto(ctx context.Context, c *whatsmeow.Client, key inbox.Med
 		}
 	}
 	if err != nil {
-		fmt.Printf("Original photo download failed: timeout=%t\n", errors.Is(err, context.DeadlineExceeded))
+		var httpErr whatsmeow.DownloadHTTPError
+		switch {
+		case errors.As(err, &httpErr):
+			fmt.Printf("Original photo download failed: HTTP %d\n", httpErr.Response.StatusCode)
+		case errors.Is(err, context.DeadlineExceeded):
+			fmt.Println("Original photo download timed out")
+		case errors.Is(err, whatsmeow.ErrNoURLPresent):
+			fmt.Println("Original photo has no download path")
+		default:
+			fmt.Printf("Original photo download failed: %T\n", err)
+		}
 		return inbox.ViewerImage{}, err
 	}
 	defer clear(data)
+	if len(data) > fullPhotoMax {
+		return inbox.ViewerImage{}, ErrNoPhoto
+	}
 	image, err := decode(ctx, data, pixelLimit)
 	if err != nil {
 		fmt.Println("Original photo decode failed")
