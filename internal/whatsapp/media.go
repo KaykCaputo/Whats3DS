@@ -141,7 +141,9 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 		if message != nil {
 			if err = proto.Unmarshal(m.Descriptor, message); err == nil && message.GetFileLength() > 0 && message.GetFileLength() <= uint64(limit) {
 				var data []byte
-				data, err = c.Download(context.WithValue(ctx, mediaBudgetKey{}, int(message.GetFileLength())), message)
+				download, cancel := context.WithTimeout(ctx, 12*time.Second)
+				data, err = c.Download(context.WithValue(download, mediaBudgetKey{}, limit), message)
+				cancel()
 				if err != nil && !errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) && !errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
 					checked = -time.Now().Add(30 * time.Second).Unix()
 				}

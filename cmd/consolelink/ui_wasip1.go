@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/metrics"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -187,7 +188,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					return
 				}
 			case job := <-mediaJobs:
-				err := feed.withBudget(job.ctx, 25*time.Second, func(work context.Context) error {
+				err := feed.withBudget(job.ctx, 18*time.Second, func(work context.Context) error {
 					return whatsapp.RefreshMedia(work, c, s, job.key)
 				})
 				if err != nil && !errors.Is(err, context.Canceled) {
@@ -279,6 +280,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/heap/live:bytes"}, {Name: "/memory/classes/total:bytes"}}
 	var avatarPending, mediaPending bool
 	var pictureToLoad inbox.MediaKey
+	var previewRetryAt time.Time
 	var cancelMedia context.CancelFunc
 	var visibleMask, layoutRevision, checkedRevision uint32
 	var layoutChat string
@@ -638,8 +640,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 		}
 		maintenanceDue := idle && !repairPending && !avatarPending && !mediaPending && !now.Before(maintenanceAt)
+		mediaRetryDue := !previewRetryAt.IsZero() && !now.Before(previewRetryAt) && !mediaPending && !avatarPending
 		dbChanged := readVersion != version && !now.Before(nextRead)
-		if !composing && (!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue) {
+		if !composing && (!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue || mediaRetryDue) {
 			viewStarted := time.Now()
 			if !haveChats || chatVersion != version || chatOffset != offset || chatFilter != filter || chatSearch != search {
 				var err error
@@ -697,6 +700,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			var avatarTarget string
 			var scopeIDs [inbox.ViewMessages]string
 			var pictureCandidate inbox.MediaKey
+			var pictureKind int
+			previewRetryAt = time.Time{}
 			imageTarget = inbox.MediaKey{}
 			scopeChanged := layoutChat != selected
 			for row, ch := range chats {
@@ -757,7 +762,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				scopeChanged = scopeChanged || scopeIDs != layoutIDs
 				if scopeChanged {
 					visibleMask = 0
-					if cancelMedia != nil {
+					if cancelMedia != nil && (layoutChat != selected || !slices.Contains(scopeIDs[:], pictureToLoad.ID)) {
 						cancelMedia()
 					}
 				}
@@ -791,8 +796,16 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 								slot++
 								entry.PreviewSlot = slot
 							}
-						} else if pictureCandidate.ID == "" && m.Media.PreviewDue(now.Unix()) {
-							pictureCandidate = mediaKey
+						} else if m.Media.PreviewDue(now.Unix()) {
+							// Prefer the newest visible sticker over an original photo download.
+							if pictureKind != 2 || m.Media.Kind == 2 {
+								pictureCandidate, pictureKind = mediaKey, m.Media.Kind
+							}
+						} else if m.Media.Checked < 0 {
+							due := time.Unix(-m.Media.Checked, 0)
+							if previewRetryAt.IsZero() || due.Before(previewRetryAt) {
+								previewRetryAt = due
+							}
 						}
 					}
 					view.Messages = append(view.Messages, entry)
@@ -809,7 +822,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				mediaPending = true
 				pictureToLoad = pictureCandidate
 			}
-			if backgroundReady && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
+			if backgroundReady && pictureCandidate.ID == "" && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
 				jobs <- avatarTarget
 				avatarPending = true
 			}
