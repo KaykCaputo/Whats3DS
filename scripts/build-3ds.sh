@@ -4,6 +4,12 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 jobs=${JOBS:-4}
 package=${1:-3dsx}
+CIA_VERSION=${CIA_VERSION:-0.1.5}
+export CIA_VERSION
+if ! printf '%s\n' "$CIA_VERSION" | grep -Eq '^(0|[1-9][0-9]?)(\.(0|[1-9][0-9]?)){2}$'; then
+    echo "CIA_VERSION must be a major.minor.micro version." >&2
+    exit 1
+fi
 rev=ff9178509f278e7e958fb0850adabd1bdac1fc2a
 tools=build/tools
 mkdir -p "$tools" build/sqlite3
@@ -49,7 +55,7 @@ cp go.mod build/wasi.mod
 cp go.sum build/wasi.sum
 go mod edit -modfile=build/wasi.mod "-replace=go.mau.fi/util=$compat" "-replace=go.mau.fi/whatsmeow=$meow_console"
 GOFIPS140=v1.0.0 GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -modfile=build/wasi.mod \
-    -trimpath -ldflags='-s -w' -o build/link-next.wasm ./cmd/consolelink
+    -trimpath -ldflags="-s -w -X main.appVersion=$CIA_VERSION" -o build/link-next.wasm ./cmd/consolelink
 if ! cmp -s build/link-next.wasm build/link.wasm || [ ! -f build/link-c/.packed ] || [ scripts/pack-link.py -nt build/link-c/.packed ]; then
     rm -rf build/link-c-next
     mkdir -p build/link-c-next

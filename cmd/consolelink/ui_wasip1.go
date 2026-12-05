@@ -262,6 +262,17 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var activeChat inbox.Chat
 	forceDraw := false
 	var nextRead, maintenanceAt, backgroundAt, reconcileAt, nextPerf, lastInput time.Time
+	var update updateAsset
+	var updateStatus string
+	var checkingUpdate, downloadingUpdate bool
+	var nextUpdateCheck time.Time
+	updateResults := make(chan updateAsset, 1)
+	updateDone := make(chan error, 1)
+	mode := updateMode()
+	updateFilename := "whats3ds.3dsx"
+	if mode == 2 {
+		updateFilename = "whats3ds.cia"
+	}
 	var readVersion, chatVersion, reconciledVersion uint64
 	var chatOffset, chatFilter int
 	var chatSearch string
@@ -304,6 +315,53 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			return nil
 		}
 		now := time.Now()
+		if mode != 0 && !checkingUpdate && update.Name == "" && !now.Before(nextUpdateCheck) {
+			checkingUpdate = true
+			updateStatus = "Checking for updates..."
+			viewDirty = true
+			go func() {
+				work, stop := context.WithTimeout(ctx, 20*time.Second)
+				defer stop()
+				result, err := checkUpdate(work, h, updateFilename)
+				if err != nil {
+					result.Digest = "unavailable"
+				}
+				updateResults <- result
+			}()
+		}
+		select {
+		case result := <-updateResults:
+			update = result
+			checkingUpdate = false
+			nextUpdateCheck = now.Add(30 * time.Minute)
+			switch {
+			case result.Digest == "unavailable":
+				updateStatus = "Could not check for updates"
+			case result.Name != "":
+				updateStatus = "Update available"
+			default:
+				updateStatus = "You're up to date"
+			}
+			viewDirty = true
+		case err := <-updateDone:
+			downloadingUpdate = false
+			if err == nil {
+				return nil
+			}
+			updateStatus = "Download failed. Try again."
+			viewDirty = true
+		default:
+		}
+		if key&0x200000 != 0 && update.Name != "" && !downloadingUpdate {
+			downloadingUpdate = true
+			updateStatus = "Downloading update..."
+			viewDirty = true
+			go func(asset updateAsset) {
+				work, stop := context.WithTimeout(ctx, 10*time.Minute)
+				defer stop()
+				updateDone <- downloadUpdate(work, h, asset)
+			}(update)
+		}
 		if !lastLoop.IsZero() && now.Sub(lastLoop) > maxLoop {
 			maxLoop = now.Sub(lastLoop)
 		}
@@ -676,7 +734,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			}
 
-			view := inbox.View{Selected: -1, Filter: filter, Online: online, Status: status}
+			view := inbox.View{Version: appVersion, UpdateStatus: updateStatus, CanUpdate: update.Name != "" && !downloadingUpdate, Selected: -1, Filter: filter, Online: online, Status: status}
 			clear(photos)
 			if view.Status == "" && recovering {
 				view.Status = "Restoring saved conversations..."

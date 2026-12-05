@@ -204,7 +204,7 @@ func run() error {
 	history.SupportInlineContacts = new(true)
 	transport := &http.Transport{DisableKeepAlives: true, TLSHandshakeTimeout: 20 * time.Second, ResponseHeaderTimeout: 30 * time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("plain HTTP disabled") }, DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
-		if err != nil || port != "443" || !allowedHost(host) {
+		if err != nil || port != "443" || !(allowedHost(host) || updateHost(host)) {
 			return nil, errors.New("unexpected WhatsApp host")
 		}
 		if err := ctx.Err(); err != nil {
@@ -240,7 +240,7 @@ func run() error {
 	}}
 	defer transport.CloseIdleConnections()
 	httpClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || req.URL.Scheme != "https" || !allowedHost(req.URL.Hostname()) {
+		if len(via) == 0 || len(via) >= 5 || req.URL.Scheme != "https" || !(allowedHost(req.URL.Hostname()) || (updateHost(via[0].URL.Hostname()) && updateHost(req.URL.Hostname()))) {
 			return errors.New("unsafe redirect")
 		}
 		return nil
@@ -311,6 +311,15 @@ func allowedHost(host string) bool {
 		}
 	}
 	return false
+}
+
+func updateHost(host string) bool {
+	switch host {
+	case "api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
+		return true
+	default:
+		return false
+	}
 }
 
 //go:wasmimport ctr relink

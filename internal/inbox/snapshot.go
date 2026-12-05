@@ -17,7 +17,7 @@ const ViewAvatarSize = ViewRows * AvatarStride
 const MediaStride = 1 + PreviewSide*PreviewSide*4
 const ActiveAvatarOffset = ViewAvatarSize + ViewMediaSlots*MediaStride
 const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+ViewSender+6+1) + 3*121 + 1
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+ViewSender+6+1) + 3*121 + 1 + 24 + 48 + 1
 
 type ViewChat struct {
 	Name, Preview, Stamp string
@@ -32,15 +32,17 @@ type ViewMessage struct {
 	PreviewSlot         uint8 // one-based, zero when no preview is loaded
 }
 type View struct {
-	Chats            []ViewChat
-	Messages         []ViewMessage // oldest first
-	Selected, Filter int
-	Online           bool
-	Status, Draft    string
-	ActiveName       string
-	ActiveGroup      bool
-	ViewOnceOpen     bool
-	ViewerOpen       bool
+	Chats                 []ViewChat
+	Messages              []ViewMessage // oldest first
+	Selected, Filter      int
+	Online                bool
+	Status, Draft         string
+	ActiveName            string
+	ActiveGroup           bool
+	ViewOnceOpen          bool
+	ViewerOpen            bool
+	Version, UpdateStatus string
+	CanUpdate             bool
 }
 
 func (v View) Encode() []byte {
@@ -109,6 +111,12 @@ func (v View) Encode() []byte {
 	}
 	if v.ViewerOpen {
 		b[at] |= 4
+	}
+	at++
+	put(v.Version, 24)
+	put(v.UpdateStatus, 48)
+	if v.CanUpdate {
+		b[at] = 1
 	}
 	return b
 }

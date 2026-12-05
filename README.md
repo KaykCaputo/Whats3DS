@@ -31,6 +31,10 @@ Run `make cia` to also build `build/whats3ds.cia`.
 
 To disconnect, open **⋮ → Settings → Unlink device**.
 
+## Updates
+
+Whats3DS checks GitHub for updates when you open your chats. Settings shows the installed version and an **Update** button when a new release is available. Tap it to download and install the update, then reopen Whats3DS. If the console can't install the CIA from the app, you can install `/3ds/whats3ds/update.cia` with FBI.
+
 ## Disclosure
 
 Bans seem rare, but the risk is not zero. WhatsApp warns that linking an account to an unofficial client can lead to a temporary or permanent ban. Use Whats3DS at your own risk. [WhatsApp Help Center](https://faq.whatsapp.com/378279804439436/)

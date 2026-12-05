@@ -12,8 +12,10 @@ typedef struct {
     LinkViewMessage history[VIEW_MESSAGES];
     char status[121], draft[121], active_name[121];
     uint8_t active_group;
+    char version[24], update_status[48];
+    uint8_t can_update;
 } LinkView;
-_Static_assert(sizeof(LinkView) == 2277, "Go/native snapshot ABI mismatch");
+_Static_assert(sizeof(LinkView) == 2350, "Go/native snapshot ABI mismatch");
 bool link_ui_open(void);
 void link_ui_close(void);
 void link_ui_draw(const LinkView *view, const uint8_t *avatars);

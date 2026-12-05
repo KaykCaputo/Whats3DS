@@ -94,7 +94,8 @@ U32 i3_ctr4_dial(wasmModuleInstance *i, U32 ptr, U32 len) {
     memcpy(host, link_buffer(i, ptr, len), len); host[len] = 0;
     for (U32 n=0;n<len;n++) if (!(isalnum((unsigned char)host[n]) || host[n]=='.' || host[n]=='-')) return -1;
     const char *domains[]={"whatsapp.com","whatsapp.net","fbcdn.net"};
-    bool allowed=false;
+    bool allowed=!strcmp(host,"api.github.com") || !strcmp(host,"github.com") ||
+        !strcmp(host,"release-assets.githubusercontent.com") || !strcmp(host,"objects.githubusercontent.com");
     for (unsigned n=0;n<3;n++) {size_t d=strlen(domains[n]);if (len>=d && !strcmp(host+len-d,domains[n]) && (len==d || host[len-d-1]=='.')) allowed=true;}
     if (!allowed) return -1;
     snprintf(url,sizeof(url),"https://%s:443/",host);

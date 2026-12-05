@@ -32,7 +32,7 @@ typedef struct {
 } Chat;
 
 static Chat active_chat;
-int link_mode(void);
+int link_mode(const char *launch_path);
 static bool ui_open;
 static LinkView live;
 static uint8_t live_avatars[(VIEW_ROWS+1)*VIEW_AVATAR_STRIDE];
@@ -352,7 +352,7 @@ static void lower_screen(void) {
         box(0, 0, 320, 36, surface);
         label(12, 6, "< Back", muted, .53f);
         label(114, 4, "Settings", ink, .68f);
-        rounded(10, 53, 300, 146, 12, surface);
+        rounded(10, 42, 300, 135, 12, surface);
         label(23, 65, "Linked device", ink, .65f);
         label(23, 93, unlinking ? "Waiting for WhatsApp..." :
               confirm_unlink ? "Remove this device from WhatsApp?" :
@@ -366,6 +366,14 @@ static void lower_screen(void) {
                 rounded(182, 128, 105, 44, 10, background);
                 label(206, 138, "Cancel", ink, .56f);
             }
+        }
+        char version[32];
+        snprintf(version, sizeof version, "Version %s", live.version);
+        label(12, 183, version, ink, .50f);
+        label(12, 207, live.update_status, muted, .47f);
+        if (live.can_update) {
+            rounded(222, 187, 88, 40, 10, tint);
+            label(237, 198, "Update", ink, .55f);
         }
         return;
     }
@@ -585,6 +593,8 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
             else settings_open=false;
             return 2048;
         }
+        if (live.can_update && !unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
+            x>=222 && y>=187 && y<227) return 0x200000;
         if (!unlinking && (keys & KEY_TOUCH) && y>=128 && y<172) {
             if (x>=22 && x<176) {
                 if (confirm_unlink) {
@@ -784,6 +794,6 @@ bool link_ui_redraw(void) {
     return true;
 }
 
-int main(void) {
-    return link_mode();
+int main(int argc, char **argv) {
+    return link_mode(argc > 0 ? argv[0] : NULL);
 }

@@ -630,11 +630,12 @@ static int link_session(void) {
         if (sockets) socExit();
         free(soc);
     }
+    const char *update_result = link_update_finish(!system_closing && workspace && exit_code == 0);
     link_diagnostic("Exit=%u peak=%u reserved=%u pages\n", exit_code, peak_pages, reserved_pages);
     bool log_saved = diagnostic != NULL;
     if (diagnostic) { fclose(diagnostic); diagnostic = NULL; }
     if (system_closing) return 0;
-    if (workspace && exit_code == 0) { gfxExit(); return 0; }
+    if (workspace && exit_code == 0 && !update_result) { gfxExit(); return 0; }
     if (workspace) {
         gfxSetDoubleBuffering(GFX_TOP,false); gfxSetDoubleBuffering(GFX_BOTTOM,false);
         consoleInit(GFX_BOTTOM,&bottom_console); consoleInit(GFX_TOP,&top_console);
@@ -642,6 +643,7 @@ static int link_session(void) {
     consoleSelect(&top_console);
     if (workspace) consoleClear();
     else i3_ctr7_display(NULL, 0, 0);
+    if (update_result) printf("Whats3DS update\n\n%s\n", update_result);
     if (cancelled) printf("\nLink cancelled.\n");
     if (first_error_len) printf("\x1b[0m\x1b[2J\x1b[HWhats3DS | Runtime error\n\n%s\n", first_error);
     if (log_saved) printf("\nDetails: /3ds/whats3ds/runtime.log\n");
@@ -660,7 +662,8 @@ static int link_session(void) {
     return 0;
 }
 
-int link_mode(void) {
+int link_mode(const char *launch_path) {
+    link_update_init(launch_path);
     int result;
     do { result = link_session(); } while (should_relink && !system_closing && aptMainLoop());
     system_closing = system_closing || aptShouldClose();

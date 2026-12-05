@@ -37,6 +37,8 @@ AccessControlInfo:
     - 1f000000-1f5fffff:r
   ServiceAccessControl:
     - APT:U
+    - am:net
+    - am:u
     - cfg:u
     - fs:USER
     - gsp::Gpu
