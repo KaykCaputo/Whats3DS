@@ -71,11 +71,17 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	defer c.RemoveEventHandler(healthHandler)
 	jobs := make(chan string, 1)
 	type mediaJob struct {
-		key inbox.MediaKey
-		ctx context.Context
+		key      inbox.MediaKey
+		ctx      context.Context
+		embedded bool
 	}
 	mediaJobs := make(chan mediaJob, 1)
-	mediaDone := make(chan struct{}, 1)
+	type mediaResult struct {
+		key          inbox.MediaKey
+		embeddedMiss bool
+	}
+	mediaDone := make(chan mediaResult, 1)
+	mediaStopped := make(chan struct{})
 	viewerJobs := make(chan viewerRequest, 1)
 	lowMemory := membudget() < 512
 	viewerDone := make(chan viewerResult, 1)
@@ -189,21 +195,6 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					clear(image.Pixels)
 					return
 				}
-			case job := <-mediaJobs:
-				err := feed.withBudget(job.ctx, 18*time.Second, func(work context.Context) error {
-					return whatsapp.RefreshMedia(work, c, s, job.key)
-				})
-				if err != nil && !errors.Is(err, context.Canceled) {
-					select {
-					case reports <- fmt.Errorf("media preview: %w", err):
-					default:
-					}
-				}
-				select {
-				case mediaDone <- struct{}{}:
-				case <-ctx.Done():
-					return
-				}
 			case jid := <-jobs:
 				err := feed.withBudget(ctx, 25*time.Second, func(work context.Context) error {
 					return whatsapp.RefreshAvatar(work, c, h, s, jid)
@@ -216,6 +207,42 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 				select {
 				case avatarDone <- jid:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer close(mediaStopped)
+		// One decoder owns this buffer. The renderer has three separate
+		// fixed preview slots for the visible part of the conversation.
+		pixels := make([]byte, inbox.PreviewBytes)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case job := <-mediaJobs:
+				result := mediaResult{key: job.key}
+				var err error
+				if job.embedded {
+					var ready bool
+					ready, err = whatsapp.RefreshEmbeddedPreview(job.ctx, s, job.key, pixels)
+					result.embeddedMiss = err == nil && !ready
+				} else {
+					err = feed.withBudget(job.ctx, 18*time.Second, func(work context.Context) error {
+						return whatsapp.RefreshMedia(work, c, s, job.key, pixels)
+					})
+				}
+				clear(pixels)
+				if err != nil && !errors.Is(err, context.Canceled) {
+					select {
+					case reports <- fmt.Errorf("media preview: %w", err):
+					default:
+					}
+				}
+				select {
+				case mediaDone <- result:
 				case <-ctx.Done():
 					return
 				}
@@ -247,6 +274,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	defer func() {
 		cancel()
 		<-done
+		<-mediaStopped
 		viewer.close()
 		select {
 		case result := <-viewerDone:
@@ -292,7 +320,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var maxLoop time.Duration
 	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/heap/live:bytes"}, {Name: "/memory/classes/total:bytes"}}
 	var avatarPending, mediaPending bool
+	var mediaEmbedded bool
 	var pictureToLoad inbox.MediaKey
+	embeddedMisses := make(map[inbox.MediaKey]struct{}, inbox.ViewMessages)
 	var previewRetryAt time.Time
 	var cancelMedia context.CancelFunc
 	var visibleMask, layoutRevision, checkedRevision uint32
@@ -438,12 +468,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				status = ""
 			}
 			viewDirty = true
-		case <-mediaDone:
+		case result := <-mediaDone:
 			if cancelMedia != nil {
 				cancelMedia()
 				cancelMedia = nil
 			}
 			mediaPending = false
+			if result.embeddedMiss && result.key.JID == selected && slices.Contains(layoutIDs[:], result.key.ID) {
+				embeddedMisses[result.key] = struct{}{}
+			}
 			viewDirty = true
 		case jid := <-avatarDone:
 			avatarPending = false
@@ -778,6 +811,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			var scopeIDs [inbox.ViewMessages]string
 			var pictureCandidate inbox.MediaKey
 			var pictureKind int
+			var pictureEmbedded bool
 			previewRetryAt = time.Time{}
 			imageTarget = inbox.MediaKey{}
 			scopeChanged := layoutChat != selected
@@ -873,6 +907,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 				scopeChanged = scopeChanged || scopeIDs != layoutIDs
 				if scopeChanged {
+					clear(embeddedMisses)
 					visibleMask = 0
 					if cancelMedia != nil && (layoutChat != selected || !slices.Contains(scopeIDs[:], pictureToLoad.ID)) {
 						cancelMedia()
@@ -914,15 +949,19 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 								slot++
 								entry.PreviewSlot = slot
 							}
-						} else if m.Media.PreviewDue(now.Unix()) {
-							// Prefer the newest visible sticker over an original photo download.
-							if pictureKind != 2 || m.Media.Kind == 2 {
-								pictureCandidate, pictureKind = mediaKey, m.Media.Kind
-							}
-						} else if m.Media.Checked < 0 {
-							due := time.Unix(-m.Media.Checked, 0)
-							if previewRetryAt.IsZero() || due.Before(previewRetryAt) {
-								previewRetryAt = due
+						} else {
+							_, triedEmbedded := embeddedMisses[mediaKey]
+							local := m.HasEmbedded && !triedEmbedded
+							if local || online && m.Media.PreviewDue(now.Unix()) {
+								if pictureCandidate.ID == "" || local && !pictureEmbedded ||
+									local == pictureEmbedded && pictureKind != 2 && m.Media.Kind == 2 {
+									pictureCandidate, pictureKind, pictureEmbedded = mediaKey, m.Media.Kind, local
+								}
+							} else if online && m.Media.Checked < 0 {
+								due := time.Unix(-m.Media.Checked, 0)
+								if previewRetryAt.IsZero() || due.Before(previewRetryAt) {
+									previewRetryAt = due
+								}
 							}
 						}
 					}
@@ -932,12 +971,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					view.Draft = draft
 				}
 			}
-			if pictureCandidate.ID != "" && online && !recovering && !pending && !pinSyncPending &&
-				!repairPending && !mediaPending && !avatarPending && !oncePending && viewer.ctx == nil {
+			if pictureEmbedded && mediaPending && !mediaEmbedded && cancelMedia != nil {
+				cancelMedia()
+			}
+			if pictureCandidate.ID != "" && !mediaPending && !oncePending && viewer.ctx == nil {
 				var jobContext context.Context
 				jobContext, cancelMedia = context.WithCancel(ctx)
-				mediaJobs <- mediaJob{key: pictureCandidate, ctx: jobContext}
+				mediaJobs <- mediaJob{key: pictureCandidate, ctx: jobContext, embedded: pictureEmbedded}
 				mediaPending = true
+				mediaEmbedded = pictureEmbedded
 				pictureToLoad = pictureCandidate
 			}
 			if backgroundReady && pictureCandidate.ID == "" && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {

@@ -7,8 +7,13 @@ import (
 
 // StickerPreview displays the first frame of an animated WebP on a 3DS.
 func StickerPreview(data []byte) ([]byte, error) {
+	return StickerPreviewInto(make([]byte, PreviewBytes), data, MaxPreviewSourceSide)
+}
+
+// StickerPreviewInto decodes the first frame into a caller-owned buffer.
+func StickerPreviewInto(dst, data []byte, maxSide int) ([]byte, error) {
 	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
-		return Preview(data)
+		return PreviewInto(dst, data, maxSide)
 	}
 	for pos := 12; pos <= len(data)-8; {
 		size := binary.LittleEndian.Uint32(data[pos+4:])
@@ -18,7 +23,7 @@ func StickerPreview(data []byte) ([]byte, error) {
 		frame := data[pos+8 : pos+8+int(size)]
 		switch string(data[pos : pos+4]) {
 		case "VP8 ", "VP8L":
-			return Preview(data)
+			return PreviewInto(dst, data, maxSide)
 		case "ANMF":
 			if len(frame) < 24 {
 				break
@@ -26,7 +31,7 @@ func StickerPreview(data []byte) ([]byte, error) {
 			// The frame header stores width and height minus one as 24-bit LE.
 			w := int(frame[6]) | int(frame[7])<<8 | int(frame[8])<<16
 			h := int(frame[9]) | int(frame[10])<<8 | int(frame[11])<<16
-			if w >= 640 || h >= 640 {
+			if w >= maxSide || h >= maxSide {
 				return nil, errors.New("sticker frame exceeds preview budget")
 			}
 			chunks := frame[16:]
@@ -44,7 +49,7 @@ func StickerPreview(data []byte) ([]byte, error) {
 				copy(still[24:30], frame[6:12])
 			}
 			copy(still[header:], chunks)
-			return Preview(still)
+			return PreviewInto(dst, still, maxSide)
 		}
 		pos += 8 + int(size) + int(size&1)
 	}

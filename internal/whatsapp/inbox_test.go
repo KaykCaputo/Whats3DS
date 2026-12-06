@@ -3,8 +3,12 @@
 package whatsapp
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/base64"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +23,40 @@ import (
 	"google.golang.org/protobuf/proto"
 	"whats3ds/internal/inbox"
 )
+
+func TestVisibleEmbeddedPreviewWorksOffline(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	key := inbox.MediaKey{JID: "456@s.whatsapp.net", ID: "photo"}
+	img := image.NewNRGBA(image.Rect(0, 0, 8, 4))
+	img.SetNRGBA(4, 2, color.NRGBA{R: 255, A: 255})
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMedia(t.Context(), db, key, inbox.Media{Kind: 1, Embedded: encoded.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	pixels := bytes.Repeat([]byte{255}, inbox.PreviewBytes)
+	if ready, err := RefreshEmbeddedPreview(t.Context(), s, key, pixels); !ready || err != nil {
+		t.Fatalf("embedded preview ready = %t, err = %v", ready, err)
+	}
+	clear(pixels)
+	preview, err := s.CachedPreview(t.Context(), key)
+	if err != nil || len(preview) != inbox.PreviewBytes || preview[3] != 0 || bytes.Equal(pixels, preview) {
+		t.Fatalf("invalid cached preview of %d bytes, err = %v", len(preview), err)
+	}
+}
 
 func TestInboxRespectsRemoteReadState(t *testing.T) {
 	db, err := sql.Open("sqlite3", ":memory:")

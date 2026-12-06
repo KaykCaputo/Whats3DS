@@ -45,6 +45,7 @@ type Message struct {
 	Media                            Media
 	HasMedia                         bool
 	HasPreview                       bool
+	HasEmbedded                      bool
 }
 type Execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -211,7 +212,7 @@ AND existing.jid=COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid))
 	return out, rows.Err()
 }
 func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message, error) {
-	query := `SELECT m.id,m.sender,substr(m.body,1,?4),length(m.body),m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0)
+	query := `SELECT m.id,m.sender,substr(m.body,1,?4),length(m.body),m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0),COALESCE(length(p.embedded),0)>0
 FROM ui_messages m LEFT JOIN ui_receipts r ON (r.account,r.jid,r.id)=(m.account,m.jid,m.id)
 LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)`
 	if strings.HasSuffix(jid, "@g.us") {
@@ -235,7 +236,7 @@ LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.wha
 	var out []Message
 	for rows.Next() {
 		m := Message{JID: jid}
-		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.BodyRunes, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked); err != nil {
+		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.BodyRunes, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked, &m.HasEmbedded); err != nil {
 			return nil, err
 		}
 		m.HasMedia = m.Media.Kind != 0

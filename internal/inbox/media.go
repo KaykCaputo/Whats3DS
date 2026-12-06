@@ -63,3 +63,14 @@ func (s Store) CachedPreview(ctx context.Context, key MediaKey) ([]byte, error) 
 		s.Account, key.JID, key.ID).Scan(&preview)
 	return preview, err
 }
+
+// EmbeddedPreview reads only the small thumbnail needed for offline decoding.
+func (s Store) EmbeddedPreview(ctx context.Context, key MediaKey, limit int) ([]byte, error) {
+	var data []byte
+	err := s.DB.QueryRowContext(ctx, `SELECT embedded FROM ui_media WHERE account=? AND jid=? AND id=?
+AND preview IS NULL AND length(embedded) BETWEEN 1 AND ?`, s.Account, key.JID, key.ID, limit).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return data, err
+}
