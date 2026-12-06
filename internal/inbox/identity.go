@@ -47,6 +47,11 @@ descriptor=COALESCE(ui_media.descriptor,excluded.descriptor),embedded=COALESCE(u
 preview=COALESCE(ui_media.preview,excluded.preview),checked=min(ui_media.checked,excluded.checked)`
 const mergeReceipts = `INSERT INTO ui_receipts(account,jid,id,state) SELECT account,?,id,state FROM ui_receipts WHERE account=? AND jid=?
 ON CONFLICT(account,jid,id) DO UPDATE SET state=max(ui_receipts.state,excluded.state)`
+const mergeReadState = `INSERT INTO ui_read_state(account,jid,read_through,history_at)
+SELECT account,?,read_through,history_at FROM ui_read_state WHERE account=? AND jid=?
+ON CONFLICT(account,jid) DO UPDATE SET read_through=max(ui_read_state.read_through,excluded.read_through),
+history_at=max(ui_read_state.history_at,excluded.history_at)`
+const deleteAliasReadState = `DELETE FROM ui_read_state WHERE account=? AND jid=?`
 const deleteAliasReceipts = `DELETE FROM ui_receipts WHERE account=? AND jid=?`
 const deleteAliasMedia = `DELETE FROM ui_media WHERE account=? AND jid=?`
 const deleteAliasMessages = `DELETE FROM ui_messages WHERE account=? AND jid=?`
@@ -81,13 +86,13 @@ func (s Store) Reconcile(ctx context.Context) error {
 		// A mapping may have changed since the scan; resolve it again in the transaction.
 		target, err := Canonical(ctx, tx, p[0])
 		if err == nil && target != p[0] {
-			for _, query := range []string{mergeChat, mergeMessages, mergePins, mergeMedia, mergeReceipts} {
+			for _, query := range []string{mergeChat, mergeMessages, mergePins, mergeMedia, mergeReceipts, mergeReadState} {
 				if _, err = tx.ExecContext(ctx, query, target, s.Account, p[0]); err != nil {
 					break
 				}
 			}
 			if err == nil {
-				for _, query := range []string{deleteAliasMessages, deleteAliasChat, deleteAliasPins, deleteAliasMedia, deleteAliasReceipts} {
+				for _, query := range []string{deleteAliasMessages, deleteAliasChat, deleteAliasPins, deleteAliasMedia, deleteAliasReceipts, deleteAliasReadState} {
 					if _, err = tx.ExecContext(ctx, query, s.Account, p[0]); err != nil {
 						break
 					}

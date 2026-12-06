@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS ui_pin_sync (account TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ui_pin_overrides (account TEXT NOT NULL,jid TEXT NOT NULL,pinned INTEGER NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,jid));
 CREATE TABLE IF NOT EXISTS ui_opened_photos (account TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(account,id));
 CREATE TABLE IF NOT EXISTS ui_receipts (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(account,jid,id));
+CREATE TABLE IF NOT EXISTS ui_read_state (account TEXT NOT NULL,jid TEXT NOT NULL,read_through INTEGER NOT NULL DEFAULT 0,history_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,jid));
 CREATE INDEX IF NOT EXISTS ui_positive_history_pins ON ui_history_pins(account,jid) WHERE pin>0;
 CREATE INDEX IF NOT EXISTS ui_positive_pin_overrides ON ui_pin_overrides(account,jid) WHERE pinned;
 CREATE INDEX IF NOT EXISTS ui_positive_chat_settings ON whatsmeow_chat_settings(our_jid,chat_jid) WHERE pinned;
@@ -121,7 +122,11 @@ func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, er
 }
 
 func (s Store) UpdateChat(ctx context.Context, q Execer, jid string, stamp int64, unread int) error {
-	_, err := q.ExecContext(ctx, `UPDATE ui_chats SET updated=max(updated,?),unread=unread+? WHERE account=? AND jid=?`, stamp, unread, s.Account, jid)
+	_, err := q.ExecContext(ctx, `UPDATE ui_chats SET updated=max(updated,?1),
+unread=unread+CASE WHEN NOT EXISTS(
+SELECT 1 FROM ui_read_state WHERE account=?3 AND jid=?4 AND read_through>0 AND read_through>=?1
+) THEN ?2 ELSE 0 END
+WHERE account=?3 AND jid=?4`, stamp, unread, s.Account, jid)
 	return err
 }
 
@@ -231,10 +236,6 @@ LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.wha
 		out = append(out, m)
 	}
 	return out, rows.Err()
-}
-func (s Store) Read(ctx context.Context, jid string) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE ui_chats SET unread=0 WHERE account=? AND jid=?`, s.Account, jid)
-	return err
 }
 func (s Store) Avatar(ctx context.Context, jid string) ([]byte, int64, error) {
 	var b []byte

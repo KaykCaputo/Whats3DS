@@ -11,6 +11,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -190,9 +191,10 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 							}
 						}
 						latest := int64(conv.GetLastMsgTimestamp())
-						if latest == 0 && len(messages) > 0 {
+						if latest == 0 {
 							latest = int64(conv.GetConversationTimestamp())
 						}
+						historyStamp := latest
 						var pushName string
 						for _, hm := range messages[start:end] {
 							if hm.GetMessage() == nil {
@@ -233,6 +235,16 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 						}
 						if pushName != "" && rank < 4 {
 							if err := s.Name(ctx, tx, thread, pushName, 2); err != nil {
+								return err
+							}
+						}
+						if start == 0 && e.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND &&
+							(conv.UnreadCount != nil || conv.GetMarkedAsUnread()) {
+							unread := int(min(conv.GetUnreadCount(), 255))
+							if conv.GetMarkedAsUnread() {
+								unread = max(unread, 1)
+							}
+							if err := s.ApplyHistoryUnread(ctx, tx, thread, historyStamp, unread); err != nil {
 								return err
 							}
 						}
@@ -280,6 +292,20 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 			if supported(e.JID) && e.Action != nil {
 				err = s.ApplyPin(ctx, e.JID.ToNonAD().String(), e.Action.GetPinned(), e.Timestamp.Unix())
 			}
+		case *events.MarkChatAsRead:
+			if supported(e.JID) && e.Action.GetRead() {
+				stamp := e.Action.GetMessageRange().GetLastMessageTimestamp()
+				if stamp <= 0 && !e.Timestamp.IsZero() {
+					stamp = e.Timestamp.Unix()
+				}
+				err = transaction(ctx, db, func(tx *sql.Tx) error {
+					chat, err := inbox.Canonical(ctx, tx, e.JID.ToNonAD().String())
+					if err != nil {
+						return err
+					}
+					return s.ReadThrough(ctx, tx, chat, stamp)
+				})
+			}
 		case *events.Receipt:
 			if e.IsFromMe && (e.Type == types.ReceiptTypePlayed || e.Type == types.ReceiptTypePlayedSelf) {
 				for _, id := range e.MessageIDs {
@@ -288,6 +314,16 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 						break
 					}
 				}
+				break
+			}
+			if supported(e.Chat) && (e.Type == types.ReceiptTypeReadSelf || (e.IsFromMe && e.Type == types.ReceiptTypeRead)) {
+				err = transaction(ctx, db, func(tx *sql.Tx) error {
+					chat, err := inbox.Canonical(ctx, tx, e.Chat.ToNonAD().String())
+					if err != nil {
+						return err
+					}
+					return s.ReadByMessageIDs(ctx, tx, chat, e.MessageIDs)
+				})
 				break
 			}
 			if e.IsFromMe || !supported(e.Chat) || e.IsGroup {
