@@ -19,7 +19,7 @@ enum {
 };
 
 typedef struct {
-    char text[LIMIT + 1], sender[VIEW_SENDER];
+    char text[VIEW_BODY_BYTES], sender[VIEW_SENDER];
     bool mine;
     char stamp[6];
     uint8_t receipt, media_kind, preview_slot;
@@ -61,6 +61,8 @@ static uint16_t *viewer_pixels;
 static uint32_t viewer_width, viewer_height;
 static bool viewer_update, viewer_ready, viewer_failed;
 static bool editing, shift, symbols;
+static unsigned text_page;
+static bool text_more;
 static C2D_TextBuf textbuf, measurebuf;
 static u32 background, surface, ink, muted, accent, tint, white;
 static const char *letters[] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
@@ -139,32 +141,29 @@ static void fit_text(char *s, float max_width) {
     s[lo]=0;
 }
 
-static size_t wrap_line(char *line, const char *s) {
-    size_t n = strlen(s);
-    memcpy(line, s, n + 1);
-    if (n > 1 && width(line)*1.1f>270) {
-        // Find a fitting UTF-8 boundary with logarithmic text measurements.
-        size_t lo=0,hi=n;
-        while (lo<hi) {
-            size_t mid=(lo+hi+1)/2;
-            char saved=line[mid]; line[mid]=0;
-            bool fits=width(line)*1.1f<=270;
-            line[mid]=saved;
-            if (fits) lo=mid; else hi=mid-1;
-        }
-        n=lo;
-        while (n && ((unsigned char)line[n]&0xc0)==0x80) --n;
-        if (!n) { n=1; while (((unsigned char)line[n]&0xc0)==0x80) ++n; }
+static const char *wrap_line(char *line, const char *s) {
+    size_t available = strcspn(s, "\n");
+    memcpy(line, s, available);
+    line[available] = 0;
+    fit_text(line, 270 / 1.1f);
+    size_t n = strlen(line);
+    if (!n && available) {
+        n = 1;
+        while (((unsigned char)s[n] & 0xc0) == 0x80) ++n;
+        memcpy(line, s, n);
         line[n]=0;
     }
-    if (s[n] && s[n] != ' ') {
+    if (s[n] && s[n] != ' ' && s[n] != '\n') {
         char *space = strrchr(line, ' ');
         if (space && space != line) {
             n = (size_t)(space - line);
             line[n] = 0;
         }
     }
-    return n;
+    s += n;
+    while (*s == ' ') ++s;
+    if (*s == '\n') ++s;
+    return s;
 }
 
 static void avatar(int id, int x, int y) {
@@ -193,8 +192,10 @@ static void status_bar(const char *status, u32 indicator) {
     snprintf(text, sizeof text, "%s", status);
     fit_text(text, (right - 31) / .92f);
     box(0, 222, 400, 18, surface);
-    C2D_DrawCircleSolid(12, 231, 0, 3, indicator);
-    label(21, 223, text, muted, .46f);
+    if (*text) {
+        C2D_DrawCircleSolid(12, 231, 0, 3, indicator);
+        label(21, 223, text, muted, .46f);
+    }
     label(right, 223, credit, muted, .46f);
 }
 
@@ -229,8 +230,11 @@ static void top_screen(void) {
     if (!live.active_name[0]) {
         box(0,0,400,34,surface);
         label(12,4,"Whats3DS",accent,.8f);
-        label(12,100,"Waiting for conversations...",muted,.6f);
-        status_bar(live_busy ? "Loading..." : live.status, live.online ? accent : muted);
+        char state[121];
+        snprintf(state, sizeof state, "%s", live_busy ? "Loading chats..." : live.status);
+        fit_text(state, 376 / 1.16f);
+        label(12,100,state,muted,.58f);
+        status_bar("", muted);
         return;
     }
     const Chat *chat = &active_chat;
@@ -238,14 +242,13 @@ static void top_screen(void) {
     avatar(ACTIVE_CHAT, 19, 17);
     char title[121]; snprintf(title,sizeof title,"%s",live.active_name);
     fit_text(title,345/1.3f);
-    label(41, 0, title, white, .65f);
-    label(41, 17, (live.active_group & 1) ? "Group conversation" : "Private conversation",
-          muted, .44f);
-    status_bar(live_busy ? "Loading..." : live.status, live.online ? accent : muted);
+    label(41, 4, title, white, .65f);
+    text_more = false;
     int bottom = 217;
     for (int i = chat->count - 1; i >= 0; --i) {
         const Message *m = &chat->history[i];
-        char lines[10][LIMIT + 1];
+        const bool anchor = i == chat->count - 1;
+        char lines[10][VIEW_BODY_BYTES];
         int count = 0;
         const char *start = m->text;
         bool has_media = m->media_kind != 0;
@@ -262,11 +265,20 @@ static void top_screen(void) {
         const bool show_sender = (live.active_group & 1) && !m->mine && m->sender[0];
         const int media_side = sticker ? 54 : 68;
         const int max_lines = has_media ? 3 : (show_sender ? 8 : 9);
-        while (*start && count < max_lines) {
-            start += wrap_line(lines[count++], start);
-            while (*start == ' ')
-                ++start;
+        if (anchor && text_page == UINT32_MAX) {
+            unsigned total = 0;
+            for (const char *rest = start; *rest; ++total)
+                rest = wrap_line(lines[0], rest);
+            text_page = total ? (total - 1) / max_lines : 0;
         }
+        if (anchor) {
+            for (unsigned line = 0; *start && line < text_page * max_lines; ++line)
+                start = wrap_line(lines[0], start);
+        }
+        while (*start && count < max_lines) {
+            start = wrap_line(lines[count++], start);
+        }
+        if (anchor) text_more = *start != 0;
         int widest = 0;
         for (int j = 0; j < count; ++j) {
             int w = (int)(width(lines[j]) * 1.1f) + 1;
@@ -300,7 +312,8 @@ static void top_screen(void) {
             draw_tick(x + bubble - 20, bottom - 12, tick);
             if (m->receipt >= 1) draw_tick(x + bubble - 15, bottom - 12, tick);
         }
-        label(stamp_x, bottom - 13, m->stamp, muted, .39f);
+        label(stamp_x, bottom - 14, m->stamp,
+              m->mine ? C2D_Color32(195,212,209,255) : muted, .43f);
         int text_y=bottom-h+2;
         if (show_sender) {
             label(x + 10, text_y, sender, accent, .48f);
@@ -327,6 +340,11 @@ static void top_screen(void) {
             label(x + 10, text_y + 17 * j, lines[j], ink, .55f);
         bottom -= h + 5;
     }
+    const char *status = live.status;
+    if (chat->count && (text_page || text_more || (live.text_flags & (TEXT_EARLIER | TEXT_LATER))) &&
+        !strcmp(status, "Connected"))
+        status = "Up / Down: Scroll message";
+    status_bar(live_busy ? "Loading..." : status, live.online ? accent : muted);
 }
 
 static const char *row_keys(int row) {
@@ -350,15 +368,14 @@ static void lower_screen(void) {
     }
     if (settings_open) {
         box(0, 0, 320, 36, surface);
-        label(12, 6, "< Back", muted, .53f);
+        label(12, 6, "Back", muted, .53f);
         label(114, 4, "Settings", ink, .68f);
         rounded(10, 42, 300, 135, 12, surface);
         label(23, 65, "Linked device", ink, .65f);
-        label(23, 93, unlinking ? "Waiting for WhatsApp..." :
-              confirm_unlink ? "Remove this device from WhatsApp?" :
-              "Manage this WhatsApp session.", muted, .51f);
+        if (confirm_unlink && !unlinking)
+            label(23, 93, "Remove this device from WhatsApp?", muted, .51f);
         if (unlinking) {
-            label(23, 130, "You can find the result above.", muted, .50f);
+            label(23, 130, "Unlinking device...", muted, .50f);
         } else {
             rounded(22, 128, 154, 44, 10, C2D_Color32(115,49,56,255));
             label(35, 138, confirm_unlink ? "Confirm unlink" : "Unlink device", ink, .56f);
@@ -380,11 +397,14 @@ static void lower_screen(void) {
     int bar = editing ? 0 : BAR_Y;
     rounded(5, bar + 4, editing ? 231 : 263, 40, 17, surface);
     const char *shown = active_chat.draft;
-    const char *placeholder = "Write a message...";
+    const char *placeholder = "Message";
     if (search_editing) { shown = search_input; placeholder = "Name or phone number"; }
     // Keep the insertion point visible as the line fills.
-    while (width(shown) > (editing ? 222 : 246))
-        ++shown;
+    while (width(shown) > (editing ? 222 : 246)) {
+        size_t length;
+        utf8_scalar(shown, &length);
+        shown += length;
+    }
     label(12, bar + 13, *shown ? shown : placeholder,
           *shown ? ink : muted, .5f);
     if (!editing) {
@@ -408,16 +428,18 @@ static void lower_screen(void) {
                 rounded(x, 36, 69, 23, 11, i == live.filter ? tint : surface);
                 label(x + (69 - (int)width(tabs[i])) / 2, 39, tabs[i], ink, .5f);
             }
-            label(238, 39, "Swipe", muted, .43f);
         }
         C2D_DrawCircleSolid(292, bar + 24, 0, 18, tint);
         C2D_DrawTriangle(284, bar + 16, white, 302, bar + 24, white, 284,
                          bar + 32, white, 0);
         C2D_DrawTriangle(283, bar + 22, tint, 293, bar + 24, tint, 283,
                          bar + 26, tint, 0);
-        if (!live.count)
-            label(12, ROW_Y + 10, search_query[0] ? "No matching contacts" : "No conversations",
-                  muted, .55f);
+        if (!live.count) {
+            const char *empty = search_query[0] ? "No matching contacts" :
+                live.filter == 1 ? "No unread chats" :
+                live.filter == 2 ? "No group chats" : "No conversations";
+            label(12, ROW_Y + 10, empty, muted, .55f);
+        }
         for (int id = 0; id < live.count; ++id) {
             const LinkViewChat *c = &live.chats[id];
             int y = ROW_Y + id * ROW_H;
@@ -430,18 +452,27 @@ static void lower_screen(void) {
             fit_text(name,220/1.22f);
             label(48, y + 1, name, ink, .61f);
             if (c->group & 2) {
-                box(270,y+24,9,5,muted); box(273,y+20,3,13,muted);
+                box(271, y + 22, 9, 2, muted);
+                box(273, y + 24, 5, 4, muted);
+                box(271, y + 28, 9, 2, muted);
+                box(275, y + 30, 1, 4, muted);
             }
-            label(276, y + 3, c->stamp, c->unread ? accent : muted, .44f);
+            label(304 - (int)(width(c->stamp) * .88f), y + 3, c->stamp,
+                  c->unread ? accent : muted, .44f);
             char preview[LIMIT + 1];
             memcpy(preview, c->preview, sizeof preview);
             fit_text(preview,217);
             label(48, y + 21, preview, muted, .47f);
             if (c->unread) {
-                C2D_DrawCircleSolid(295, y + 32, 0, 9, accent);
                 char badge[4];
-                snprintf(badge, sizeof badge, "%u", (unsigned)c->unread % 100);
-                label(292, y + 24, badge, background, .45f);
+                if (c->unread >= 100) {
+                    memcpy(badge, "99+", sizeof badge);
+                    rounded(282, y + 23, 26, 18, 8, accent);
+                } else {
+                    C2D_DrawCircleSolid(295, y + 32, 0, 9, accent);
+                    snprintf(badge, sizeof badge, "%u", (unsigned)c->unread);
+                }
+                label(295 - (int)(width(badge) * .45f), y + 24, badge, background, .45f);
             }
             box(48, y + ROW_H - 1, 262, 1, surface);
         }
@@ -551,6 +582,7 @@ bool link_ui_open(void) {
     white=ink=C2D_Color32(237,245,244,255); muted=C2D_Color32(176,196,195,255);
     accent=C2D_Color32(111,222,173,255); tint=C2D_Color32(32,91,77,255);
     ui_open=true; editing=false; live_post=false;
+    text_page=0; text_more=false;
     settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
     search_query[0]=search_input[0]=0; composed[0]=0; live_busy=false; photos_pending=false;
     memset(live_avatars,0,sizeof live_avatars);
@@ -654,6 +686,20 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         if (y>=65 && y<194) return 0x10000 | ((y-65)/43);
         if (!search_query[0] && y>=36 && y<59 && x>=7 && x<235) return 0x20000 | ((x-7)/76);
     }
+    if (live.messages && (keys & KEY_UP)) {
+        if (text_page && text_page != UINT32_MAX) {
+            --text_page;
+            return 2048;
+        }
+        if (live.text_flags & TEXT_EARLIER) return 0x400000;
+    }
+    if (live.messages && (keys & KEY_DOWN)) {
+        if (text_more) {
+            ++text_page;
+            return 2048;
+        }
+        if (live.text_flags & TEXT_LATER) return 0x800000;
+    }
     return ((keys&KEY_UP)?1:0)|((keys&KEY_DOWN)?2:0)|((keys&KEY_LEFT)?4:0)|
            ((keys&KEY_RIGHT)?8:0)|((keys&KEY_L)?64:0)|((keys&KEY_R)?128:0)|((keys&KEY_X)?256:0);
 }
@@ -665,6 +711,10 @@ size_t link_ui_draft(char *out,size_t size) {
 void link_ui_draw(const LinkView *view,const uint8_t *photo) {
     char local_draft[LIMIT+1];
     if (editing) memcpy(local_draft,active_chat.draft,sizeof local_draft);
+    if (memcmp(live.text_cursor, view->text_cursor, sizeof live.text_cursor)) {
+        text_page = (view->text_flags & TEXT_FROM_END) ? UINT32_MAX : 0;
+        text_more = false;
+    }
     memcpy(&live,view,sizeof live);
     if (live.count>VIEW_ROWS || live.messages>VIEW_MESSAGES || live.filter>2 ||
         (live.selected!=255 && live.selected>=live.count)) return;
@@ -682,7 +732,7 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
         memcpy(chat->draft,editing ? local_draft : live.draft,sizeof chat->draft);
         chat->count=live.messages;
         for (int i=0;i<live.messages;i++) {
-            live.history[i].body[120]=live.history[i].sender[VIEW_SENDER-1]=live.history[i].stamp[5]=0;
+            live.history[i].body[VIEW_BODY_BYTES-1]=live.history[i].sender[VIEW_SENDER-1]=live.history[i].stamp[5]=0;
             memcpy(chat->history[i].text,live.history[i].body,sizeof chat->history[i].text);
             memcpy(chat->history[i].sender,live.history[i].sender,sizeof chat->history[i].sender);
             memcpy(chat->history[i].stamp,live.history[i].stamp,sizeof chat->history[i].stamp);

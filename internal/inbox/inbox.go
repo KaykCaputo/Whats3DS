@@ -39,6 +39,7 @@ type Chat struct {
 type Message struct {
 	JID, ID, Sender, SenderJID, Body string
 	Stamp                            int64
+	BodyRunes                        int
 	Outgoing                         bool
 	Receipt                          ReceiptState
 	Media                            Media
@@ -109,7 +110,8 @@ func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, er
 	if m.JID == "" || m.ID == "" || m.Body == "" {
 		return false, nil
 	}
-	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), m.SenderJID, Limit(m.Body, 4096), m.Stamp, m.Outgoing)
+	body := strings.ReplaceAll(strings.ToValidUTF8(m.Body, "?"), "\x00", " ")
+	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), m.SenderJID, body, m.Stamp, m.Outgoing)
 	if err != nil {
 		return false, err
 	}
@@ -117,6 +119,10 @@ func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, er
 	if err == nil && n == 0 && m.SenderJID != "" {
 		// History can restore the participant ID on messages saved by older builds.
 		_, err = q.ExecContext(ctx, `UPDATE ui_messages SET sender_jid=? WHERE account=? AND jid=? AND id=? AND sender_jid=''`, m.SenderJID, s.Account, m.JID, m.ID)
+	}
+	if err == nil && n == 0 && len(body) > 4096 {
+		// A fresh history copy can restore a message cut by the old storage limit.
+		_, err = q.ExecContext(ctx, `UPDATE ui_messages SET body=? WHERE account=? AND jid=? AND id=? AND body=?`, body, s.Account, m.JID, m.ID, Limit(body, 4096))
 	}
 	return n > 0, err
 }
@@ -148,7 +154,7 @@ const chatCandidates = `WITH recent AS (
 ) `
 
 func (s Store) Chats(ctx context.Context, offset, filter int, search string) ([]Chat, error) {
-	query := `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),NULLIF(p.first_name,''),NULLIF(a.first_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),NULLIF(c.name,''),'') AS display_name,c.unread,COALESCE((SELECT m.body FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE(o.pinned, COALESCE(pa.pinned,0) OR COALESCE(pp.pinned,0) OR max(COALESCE(h.pin,0),COALESCE(ha.pin,0))>0) AS is_pinned FROM ui_chats c
+	query := `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),NULLIF(p.first_name,''),NULLIF(a.first_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),NULLIF(c.name,''),'') AS display_name,c.unread,COALESCE((SELECT substr(m.body,1,120) FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE(o.pinned, COALESCE(pa.pinned,0) OR COALESCE(pp.pinned,0) OR max(COALESCE(h.pin,0),COALESCE(ha.pin,0))>0) AS is_pinned FROM ui_chats c
 LEFT JOIN whatsmeow_lid_map l ON l.pn=substr(c.jid,1,instr(c.jid,'@')-1) AND c.jid LIKE '%@s.whatsapp.net'
 LEFT JOIN whatsmeow_contacts p ON p.our_jid=c.account AND p.their_jid=c.jid
 LEFT JOIN whatsmeow_contacts a ON a.our_jid=c.account AND a.their_jid=l.lid||'@lid'
@@ -205,7 +211,7 @@ AND existing.jid=COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid))
 	return out, rows.Err()
 }
 func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message, error) {
-	query := `SELECT m.id,m.sender,m.body,m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0)
+	query := `SELECT m.id,m.sender,substr(m.body,1,?4),length(m.body),m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0)
 FROM ui_messages m LEFT JOIN ui_receipts r ON (r.account,r.jid,r.id)=(m.account,m.jid,m.id)
 LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)`
 	if strings.HasSuffix(jid, "@g.us") {
@@ -220,8 +226,8 @@ LEFT JOIN whatsmeow_contacts a ON a.our_jid=m.account AND a.their_jid=COALESCE(l
 LEFT JOIN ui_chats n ON n.account=m.account AND n.jid=m.sender_jid AND n.rank>=4
 LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.whatsapp.net',pl.lid||'@lid') AND an.rank>=4`
 	}
-	query += ` WHERE m.account=? AND m.jid=? ORDER BY m.stamp DESC,m.id DESC LIMIT 6 OFFSET ?`
-	rows, err := s.DB.QueryContext(ctx, query, s.Account, jid, offset)
+	query += ` WHERE m.account=?1 AND m.jid=?2 ORDER BY m.stamp DESC,m.id DESC LIMIT 6 OFFSET ?3`
+	rows, err := s.DB.QueryContext(ctx, query, s.Account, jid, offset, ViewBodyRunes)
 	if err != nil {
 		return nil, err
 	}
@@ -229,13 +235,24 @@ LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.wha
 	var out []Message
 	for rows.Next() {
 		m := Message{JID: jid}
-		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked); err != nil {
+		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.BodyRunes, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked); err != nil {
 			return nil, err
 		}
 		m.HasMedia = m.Media.Kind != 0
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// MessageText loads a bounded UTF-8 window of the message currently on screen.
+func (s Store) MessageText(ctx context.Context, m Message, part int) (string, error) {
+	if part == 0 {
+		return m.Body, nil
+	}
+	var body string
+	err := s.DB.QueryRowContext(ctx, `SELECT substr(body,?,?) FROM ui_messages WHERE account=? AND jid=? AND id=?`,
+		part*ViewBodyRunes+1, ViewBodyRunes, s.Account, m.JID, m.ID).Scan(&body)
+	return body, err
 }
 func (s Store) Avatar(ctx context.Context, jid string) ([]byte, int64, error) {
 	var b []byte

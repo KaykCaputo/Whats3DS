@@ -1,6 +1,7 @@
 package inbox
 
 import (
+	"encoding/binary"
 	"strings"
 	"unicode"
 )
@@ -11,13 +12,15 @@ const ViewRows = 3
 const ViewMessages = 6
 const ViewMediaSlots = 3
 const ViewText = 120
+const ViewBodyRunes = 128
+const ViewBodyBytes = ViewBodyRunes*4 + 1
 const ViewSender = 65
 const AvatarStride = 1 + AvatarSide*AvatarSide*3
 const ViewAvatarSize = ViewRows * AvatarStride
 const MediaStride = 1 + PreviewSide*PreviewSide*4
 const ActiveAvatarOffset = ViewAvatarSize + ViewMediaSlots*MediaStride
 const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(121+ViewSender+6+1) + 3*121 + 1 + 24 + 48 + 1
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+ViewSender+6+1) + 3*121 + 1 + 24 + 48 + 1 + 5
 
 type ViewChat struct {
 	Name, Preview, Stamp string
@@ -43,6 +46,10 @@ type View struct {
 	ViewerOpen            bool
 	Version, UpdateStatus string
 	CanUpdate             bool
+	TextCursor            uint32
+	TextEarlier           bool
+	TextLater             bool
+	TextFromEnd           bool
 }
 
 func (v View) Encode() []byte {
@@ -88,7 +95,14 @@ func (v View) Encode() []byte {
 		if i < messages {
 			m = v.Messages[i]
 		}
-		put(m.Body, 121)
+		body := strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) && r != '\n' {
+				return ' '
+			}
+			return r
+		}, m.Body)
+		copy(b[at:at+ViewBodyBytes-1], Limit(body, ViewBodyBytes-1))
+		at += ViewBodyBytes
 		put(m.Sender, ViewSender)
 		put(m.Stamp, 6)
 		if m.Mine {
@@ -117,6 +131,18 @@ func (v View) Encode() []byte {
 	put(v.UpdateStatus, 48)
 	if v.CanUpdate {
 		b[at] = 1
+	}
+	at++
+	binary.LittleEndian.PutUint32(b[at:], v.TextCursor)
+	at += 4
+	if v.TextEarlier {
+		b[at] |= 1
+	}
+	if v.TextLater {
+		b[at] |= 2
+	}
+	if v.TextFromEnd {
+		b[at] |= 4
 	}
 	return b
 }

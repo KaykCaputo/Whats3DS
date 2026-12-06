@@ -5,6 +5,7 @@ package whatsapp
 import (
 	"database/sql"
 	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,6 +83,52 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	assertUnread(0)
 	deliver("after-read", 121)
 	assertUnread(1)
+}
+
+func TestInboxLoadsWholeMessageInBoundedWindows(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
+	if err := s.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("olá 👋\n", 600) + "Fim."
+	message := inbox.Message{JID: "456@s.whatsapp.net", ID: "long", Body: body, Stamp: 1}
+	if err := s.Save(t.Context(), db, message, true); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := s.Messages(t.Context(), message.JID, 0)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("Messages returned %d rows, err = %v", len(msgs), err)
+	}
+	var rebuilt strings.Builder
+	for part := 0; part*inbox.ViewBodyRunes < msgs[0].BodyRunes; part++ {
+		chunk, err := s.MessageText(t.Context(), msgs[0], part)
+		if err != nil || len(chunk) >= inbox.ViewBodyBytes {
+			t.Fatalf("part %d has %d bytes, err = %v", part, len(chunk), err)
+		}
+		rebuilt.WriteString(chunk)
+	}
+	if rebuilt.String() != body {
+		t.Fatalf("rebuilt %d of %d bytes", rebuilt.Len(), len(body))
+	}
+	// A duplicate from history repairs a message stored by the previous version.
+	if _, err := db.Exec("UPDATE ui_messages SET body=? WHERE id=?", inbox.Limit(body, 4096), message.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(t.Context(), db, message, false); err != nil {
+		t.Fatal(err)
+	}
+	var restored string
+	if err := db.QueryRow("SELECT body FROM ui_messages WHERE id=?", message.ID).Scan(&restored); err != nil || restored != body {
+		t.Fatalf("history restored %d of %d bytes, err = %v", len(restored), len(body), err)
+	}
 }
 
 func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T) {

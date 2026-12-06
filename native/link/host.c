@@ -284,6 +284,12 @@ static void ui_worker(void *unused) {
             } else if (available && !awaiting) {
                 action=deferred;
                 deferred=0;
+                // Replay directions against the current text window.
+                if (action==1 || action==2 || action==4 || action==8) {
+                    uint32_t direction=action==1 ? KEY_UP : action==2 ? KEY_DOWN :
+                                       action==4 ? KEY_LEFT : KEY_RIGHT;
+                    action=link_ui_input(direction,0,0);
+                }
                 if (!action) action=gesture?gesture:link_ui_input(keys,touch.px,touch.py);
             } else if (!deferred && !link_ui_editing()) {
                 // Coalesce at most one extra scroll intent. Never queue a
@@ -388,16 +394,14 @@ static void present(void) {
 static void pairing_screen(const char *status, bool qr_visible) {
     consoleSelect(&top_console);
     printf("\x1b[0m\x1b[97;40m\x1b[2J\x1b[H"
-           "\x1b[97;42m\x1b[2;1H  Whats3DS                                        "
-           "\x1b[97;40m\x1b[6;4HLink your phone"
+           "\x1b[97;40m\x1b[3;4HWhats3DS"
+           "\x1b[6;4HLink your phone"
            "\x1b[37;40m\x1b[9;4H1  Open WhatsApp on your phone."
            "\x1b[12;4H2  Select Linked devices."
-           "\x1b[15;4H3  Tap Link a device and scan below."
-           "\x1b[92;40m\x1b[20;4H%s"
-           "\x1b[37;40m\x1b[23;4H%-43.43s"
+           "\x1b[15;4H3  Tap Link a device."
+           "\x1b[92;40m\x1b[20;4H%-43.43s"
            "\x1b[27;4HB / START  Cancel\x1b[0m",
-           qr_visible ? "QR code ready" : "Secure device connection",
-           status);
+           qr_visible ? "Scan the QR code on the touch screen." : status);
     fflush(stdout);
 }
 
@@ -421,7 +425,7 @@ void i3_ctr7_display(wasmModuleInstance *i, U32 ptr, U32 side) {
                         for (int dy = 0; dy < scale; ++dy)
                             fb[(left + (int)x * scale + dx) * 240 +
                                239 - top - (int)y * scale - dy] = 0;
-        pairing_screen("Waiting for confirmation on your phone...", true);
+        pairing_screen("", true);
     }
     present();
 }

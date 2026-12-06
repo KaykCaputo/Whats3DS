@@ -3,9 +3,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 enum { VIEW_ROWS = 3, VIEW_MESSAGES = 6, VIEW_MEDIA_SLOTS = 3, VIEW_AVATAR_STRIDE = 4801, VIEW_AVATAR_SIZE = VIEW_ROWS * VIEW_AVATAR_STRIDE, VIEW_MEDIA_SIDE = 48, VIEW_MEDIA_STRIDE = 1 + VIEW_MEDIA_SIDE*VIEW_MEDIA_SIDE*4, VIEW_ACTIVE_AVATAR_OFFSET = VIEW_AVATAR_SIZE+VIEW_MEDIA_SLOTS*VIEW_MEDIA_STRIDE, VIEW_PHOTO_SIZE = VIEW_ACTIVE_AVATAR_OFFSET+VIEW_AVATAR_STRIDE };
-enum { VIEWER_WIDTH = 400, VIEWER_HEIGHT = 240, VIEW_SENDER = 65 };
+enum { VIEWER_WIDTH = 400, VIEWER_HEIGHT = 240, VIEW_SENDER = 65, VIEW_BODY_BYTES = 513 };
+enum { TEXT_EARLIER = 1, TEXT_LATER = 2, TEXT_FROM_END = 4 };
 typedef struct { char name[121], preview[121], stamp[6]; uint8_t unread, group; } LinkViewChat;
-typedef struct { char body[121], sender[VIEW_SENDER], stamp[6]; uint8_t mine; } LinkViewMessage;
+typedef struct { char body[VIEW_BODY_BYTES], sender[VIEW_SENDER], stamp[6]; uint8_t mine; } LinkViewMessage;
 typedef struct {
     uint8_t count, selected, filter, online, messages;
     LinkViewChat chats[VIEW_ROWS];
@@ -14,8 +15,9 @@ typedef struct {
     uint8_t active_group;
     char version[24], update_status[48];
     uint8_t can_update;
+    uint8_t text_cursor[4], text_flags;
 } LinkView;
-_Static_assert(sizeof(LinkView) == 2350, "Go/native snapshot ABI mismatch");
+_Static_assert(sizeof(LinkView) == 4707, "Go/native snapshot ABI mismatch");
 bool link_ui_open(void);
 void link_ui_close(void);
 void link_ui_draw(const LinkView *view, const uint8_t *avatars);

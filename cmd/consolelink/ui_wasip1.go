@@ -37,15 +37,17 @@ func input() uint32
 func compose(buf *byte, n uint32) int32
 
 const (
-	up      = 1
-	down    = 2
-	left    = 4
-	right   = 8
-	send    = 16
-	exit    = 32
-	prev    = 64
-	next    = 128
-	refresh = 256
+	up          = 1
+	down        = 2
+	left        = 4
+	right       = 8
+	send        = 16
+	exit        = 32
+	prev        = 64
+	next        = 128
+	refresh     = 256
+	earlierText = 0x400000
+	laterText   = 0x800000
 )
 
 var bahiaTime = time.FixedZone("BRT", -3*60*60)
@@ -296,6 +298,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var visibleMask, layoutRevision, checkedRevision uint32
 	var layoutChat string
 	var layoutIDs [inbox.ViewMessages]string
+	var textChat, textMessage string
+	var textCursor uint32
+	var textPart, wantedPart int
+	var textFromEnd bool
 	avatarRetry := make(map[string]time.Time)
 	var lastPacket, lastPhotos []byte
 	photos := make([]byte, inbox.ViewPhotoSize)
@@ -575,6 +581,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				activeChat = chats[row]
 				selected = activeChat.JID
 				older = 0
+				wantedPart = 0
 			}
 			key = 0
 			viewDirty = true
@@ -593,6 +600,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		if key&8192 != 0 {
 			offset = max(0, offset-1)
 		}
+		previousOffset := older
 		if key&up != 0 {
 			older++
 		}
@@ -604,6 +612,17 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if key&right != 0 {
 			older = max(0, older-inbox.ViewMessages)
+		}
+		if older != previousOffset {
+			wantedPart = -1
+			if key&down != 0 {
+				wantedPart = 0
+			}
+		}
+		if key == earlierText {
+			wantedPart = max(0, textPart-1)
+		} else if key == laterText {
+			wantedPart = textPart + 1
 		}
 		if key&refresh != 0 {
 			if online && !pinSyncPending {
@@ -805,6 +824,41 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					older = max(0, older-inbox.ViewMessages)
 					continue
 				}
+				var activeBody string
+				if len(msgs) > 0 {
+					anchor := msgs[0]
+					lastPart := max(0, anchor.BodyRunes-1) / inbox.ViewBodyRunes
+					newMessage := selected != textChat || anchor.ID != textMessage
+					if newMessage && key&(up|down|left|right|0x10000) == 0 && older == 0 {
+						wantedPart = 0
+					}
+					part := wantedPart
+					if part < 0 {
+						part = lastPart
+					}
+					part = min(part, lastPart)
+					activeBody, err = s.MessageText(ctx, anchor, part)
+					if errors.Is(err, errSQLiteMemory) {
+						viewDirty = true
+						time.Sleep(250 * time.Millisecond)
+						continue
+					}
+					if err != nil {
+						return fmt.Errorf("load message text: %w", err)
+					}
+					if newMessage || part != textPart {
+						textFromEnd = wantedPart < 0 || (key == earlierText) ||
+							(!newMessage && part < textPart)
+						textCursor++
+					}
+					textChat, textMessage, textPart = selected, anchor.ID, part
+					wantedPart = part
+					view.TextCursor, view.TextFromEnd = textCursor, textFromEnd
+					view.TextEarlier, view.TextLater = part > 0, part < lastPart
+				} else if textMessage != "" {
+					textMessage = ""
+					textCursor++
+				}
 				onceTarget = ""
 				if !oncePending && oncePreview == nil {
 					for _, m := range msgs {
@@ -828,6 +882,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				for i := len(msgs) - 1; i >= 0; i-- {
 					m := msgs[i]
 					body := m.Body
+					if i == 0 {
+						body = activeBody
+					}
 					if m.ID == onceTarget {
 						body = "View-once photo   (Y to open)"
 					}
@@ -842,6 +899,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 						entry.MediaKind = 1
 					} else if strings.HasPrefix(m.Body, "[Sticker]") {
 						entry.MediaKind = 2
+					}
+					if i == 0 && view.TextEarlier {
+						entry.MediaKind = 0
 					}
 					if visibleMask&(1<<index) != 0 && entry.MediaKind == 1 {
 						imageTarget = inbox.MediaKey{JID: selected, ID: m.ID}
