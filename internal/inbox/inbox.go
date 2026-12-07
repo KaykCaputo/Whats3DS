@@ -4,7 +4,9 @@ package inbox
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -12,6 +14,11 @@ import (
 const Schema = `CREATE TABLE IF NOT EXISTS ui_chats (account TEXT NOT NULL, jid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, avatar BLOB, avatar_checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,jid));
 CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, sender_jid TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_messages_order ON ui_messages(account,jid,stamp DESC,id DESC);
+CREATE INDEX IF NOT EXISTS ui_messages_expiration ON ui_messages(stamp);
+CREATE TABLE IF NOT EXISTS ui_favorite_stickers (account TEXT NOT NULL, hash BLOB NOT NULL, descriptor BLOB, position INTEGER NOT NULL DEFAULT 0, action_stamp INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,hash));
+CREATE TABLE IF NOT EXISTS ui_sticker_catalog_sync (account TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ui_recent_stickers (account TEXT NOT NULL, hash BLOB NOT NULL, descriptor BLOB NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY(account,hash));
+CREATE INDEX IF NOT EXISTS ui_sticker_recency ON ui_recent_stickers(account,stamp DESC,hash);
 CREATE TABLE IF NOT EXISTS ui_history_pins (account TEXT NOT NULL, jid TEXT NOT NULL, pin INTEGER NOT NULL, PRIMARY KEY(account,jid));
 CREATE TABLE IF NOT EXISTS ui_companion_recovery (account TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,source));
 CREATE TABLE IF NOT EXISTS ui_contact_sync (account TEXT PRIMARY KEY);
@@ -20,6 +27,8 @@ CREATE TABLE IF NOT EXISTS ui_pin_overrides (account TEXT NOT NULL,jid TEXT NOT 
 CREATE TABLE IF NOT EXISTS ui_opened_photos (account TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(account,id));
 CREATE TABLE IF NOT EXISTS ui_receipts (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(account,jid,id));
 CREATE TABLE IF NOT EXISTS ui_read_state (account TEXT NOT NULL,jid TEXT NOT NULL,read_through INTEGER NOT NULL DEFAULT 0,history_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,jid));
+CREATE TABLE IF NOT EXISTS ui_deletions (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,jid,id));
+CREATE TABLE IF NOT EXISTS ui_deletion_sync (account TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS ui_positive_history_pins ON ui_history_pins(account,jid) WHERE pin>0;
 CREATE INDEX IF NOT EXISTS ui_positive_pin_overrides ON ui_pin_overrides(account,jid) WHERE pinned;
 CREATE INDEX IF NOT EXISTS ui_positive_chat_settings ON whatsmeow_chat_settings(our_jid,chat_jid) WHERE pinned;
@@ -29,6 +38,17 @@ type Store struct {
 	DB      *sql.DB
 	Account string
 }
+
+const HistoryRetentionDays = 30
+
+// HistoryCutoff returns the earliest date to retain in the local inbox.
+func HistoryCutoff(now time.Time) int64 {
+	return now.AddDate(0, 0, -HistoryRetentionDays).Unix()
+}
+
+// ErrStorageMemory indicates that SQLite could not allocate memory.
+var ErrStorageMemory = errors.New("SQLite ran out of memory")
+
 type Chat struct {
 	JID, Name string
 	Unread    int
@@ -54,6 +74,54 @@ type Execer interface {
 
 func (s Store) Init(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, Schema+MediaSchema); err != nil {
+		return err
+	}
+	var hasStickerSyncVersion bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_sticker_catalog_sync') WHERE name='version')`).Scan(&hasStickerSyncVersion); err != nil {
+		return err
+	}
+	if !hasStickerSyncVersion {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE ui_sticker_catalog_sync ADD COLUMN version INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	var hasFavoritePosition bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_favorite_stickers') WHERE name='position')`).Scan(&hasFavoritePosition); err != nil {
+		return err
+	}
+	if !hasFavoritePosition {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE ui_favorite_stickers ADD COLUMN position INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	var hasFavoriteActionStamp bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_favorite_stickers') WHERE name='action_stamp')`).Scan(&hasFavoriteActionStamp); err != nil {
+		return err
+	}
+	if !hasFavoriteActionStamp {
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE ui_favorite_stickers ADD COLUMN action_stamp INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE ui_favorite_stickers
+SET action_stamp=CASE WHEN position BETWEEN -99999999999 AND -1 THEN -position*1000 ELSE max(-position,0) END,
+ position=0`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE ui_recent_stickers SET stamp=stamp*1000 WHERE stamp>0 AND stamp<100000000000`); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if _, err := s.DB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS ui_favorite_sticker_order ON ui_favorite_stickers(
+account,(position=0 AND action_stamp>0) DESC,(CASE WHEN position=0 THEN action_stamp ELSE 0 END) DESC,
+(position=0),position) WHERE descriptor IS NOT NULL`); err != nil {
 		return err
 	}
 	var hasSenderJID bool
@@ -188,6 +256,10 @@ AND existing.jid=COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid))
 		query = strings.Replace(query, " ORDER BY is_pinned", ` AND (instr(lower(display_name),lower(?6))>0 OR (c.jid LIKE '%@s.whatsapp.net' AND instr(substr(c.jid,1,instr(c.jid,'@')-1),ltrim(?6,'+'))>0 AND ltrim(?6,'+')<>'')) ORDER BY is_pinned`, 1)
 		args = append(args, search)
 	}
+	return s.chatRows(ctx, query, args...)
+}
+
+func (s Store) chatRows(ctx context.Context, query string, args ...any) ([]Chat, error) {
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
