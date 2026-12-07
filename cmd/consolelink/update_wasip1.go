@@ -18,7 +18,7 @@ import (
 )
 
 // Build scripts set the version for both release formats.
-var appVersion = "0.1.6"
+var appVersion = "0.1.7"
 
 const releaseRepo = "https://github.com/KaykCaputo/Whats3DS"
 const maxUpdateSize = 96 << 20
