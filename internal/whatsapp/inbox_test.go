@@ -56,6 +56,24 @@ func TestVisibleEmbeddedPreviewWorksOffline(t *testing.T) {
 	if err != nil || len(preview) != inbox.PreviewBytes || preview[3] != 0 || bytes.Equal(pixels, preview) {
 		t.Fatalf("invalid cached preview of %d bytes, err = %v", len(preview), err)
 	}
+
+	// Declining a large preview during history must leave it eligible for
+	// the ordinary worker after the history notification completes.
+	key.ID = "larger-sticker"
+	descriptor, err := proto.Marshal(&waE2E.StickerMessage{FileLength: new(uint64((128 << 10) + 1))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveMedia(t.Context(), db, key, inbox.Media{Kind: 2, Descriptor: descriptor}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshCompactMedia(t.Context(), nil, s, key, pixels); err == nil {
+		t.Fatal("the compact preview accepted an oversized source")
+	}
+	media, err := s.Media(t.Context(), key)
+	if err != nil || media.Checked != 0 || len(media.Preview) != 0 {
+		t.Fatalf("compact attempt changed the cache: checked=%d, bytes=%d, err=%v", media.Checked, len(media.Preview), err)
+	}
 }
 
 func TestInboxRespectsRemoteReadState(t *testing.T) {

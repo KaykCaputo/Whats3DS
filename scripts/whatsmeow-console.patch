@@ -303,12 +303,13 @@
  	Store   *store.Device
  	Log     waLog.Logger
  	recvLog waLog.Logger
-@@ -110,6 +112,9 @@
+@@ -110,6 +112,10 @@
  
  	historySyncNotifications        chan *waE2E.HistorySyncNotification
  	historySyncHandlerStarted       atomic.Bool
 +	ConsoleAcquireSyncBudget        func(context.Context) (release func(), err error)
 +	ConsoleHistoryStarted           func()
++	ConsoleHistoryBatch             func(context.Context)
 +	ConsoleHistoryFinished          func(*waE2E.HistorySyncNotification, error)
  	ManualHistorySyncDownload       bool
  	DisableManualHistorySyncReceipt bool
@@ -576,7 +577,7 @@
 +}
 --- /dev/null
 +++ b/console_history.go
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,249 @@
 +package whatsmeow
 +
 +import (
@@ -589,7 +590,7 @@
 +	"io"
 +	"iter"
 +	"slices"
-+	"time"
++	"runtime"
 +
 +	"go.mau.fi/whatsmeow/proto/waE2E"
 +	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -614,7 +615,10 @@
 +		if cli.dispatchEvent(&events.HistorySync{Data: chunk, Notification: notif}) {
 +			return fmt.Errorf("could not persist history batch")
 +		}
-+		time.Sleep(time.Millisecond)
++		runtime.Gosched()
++		if cli.ConsoleHistoryBatch != nil {
++			cli.ConsoleHistoryBatch(ctx)
++		}
 +		return nil
 +	})
 +}

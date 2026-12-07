@@ -133,7 +133,7 @@ func (s Store) UpdateChat(ctx context.Context, q Execer, jid string, stamp int64
 unread=unread+CASE WHEN NOT EXISTS(
 SELECT 1 FROM ui_read_state WHERE account=?3 AND jid=?4 AND read_through>0 AND read_through>=?1
 ) THEN ?2 ELSE 0 END
-WHERE account=?3 AND jid=?4`, stamp, unread, s.Account, jid)
+WHERE account=?3 AND jid=?4 AND (updated<?1 OR ?2>0)`, stamp, unread, s.Account, jid)
 	return err
 }
 

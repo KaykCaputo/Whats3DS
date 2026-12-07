@@ -128,6 +128,16 @@ func RefreshEmbeddedPreview(ctx context.Context, s inbox.Store, key inbox.MediaK
 
 // RefreshMedia downloads and decodes one visible preview.
 func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, dst []byte) error {
+	return refreshMedia(ctx, c, s, key, dst, false)
+}
+
+// RefreshCompactMedia uses a smaller source budget while history is retained.
+// On failure the caller can retry with the regular budget after the import.
+func RefreshCompactMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, dst []byte) error {
+	return refreshMedia(ctx, c, s, key, dst, true)
+}
+
+func refreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, dst []byte, compact bool) error {
 	m, err := s.Media(ctx, key)
 	if err != nil || m.Kind == 0 || len(m.Preview) > 0 {
 		return err
@@ -136,9 +146,13 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 		return nil
 	}
 	checked := time.Now().Unix()
+	maxSide := inbox.MaxPreviewSourceSide
+	if compact {
+		maxSide = 512
+	}
 	var preview []byte
 	if len(m.Embedded) > 0 {
-		preview, err = inbox.PreviewInto(dst, m.Embedded, inbox.MaxPreviewSourceSide)
+		preview, err = inbox.PreviewInto(dst, m.Embedded, maxSide)
 	}
 	if len(preview) == 0 && len(m.Descriptor) > 0 {
 		type boundedDownload interface {
@@ -155,6 +169,9 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 		case 2:
 			message = &waE2E.StickerMessage{}
 		}
+		if compact {
+			limit = min(limit, 128<<10)
+		}
 		if message != nil {
 			if err = proto.Unmarshal(m.Descriptor, message); err == nil && message.GetFileLength() > 0 && message.GetFileLength() <= uint64(limit) {
 				var data []byte
@@ -166,9 +183,9 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 				}
 				if err == nil && len(data) <= limit {
 					if m.Kind == 2 {
-						preview, err = inbox.StickerPreviewInto(dst, data, inbox.MaxPreviewSourceSide)
+						preview, err = inbox.StickerPreviewInto(dst, data, maxSide)
 					} else {
-						preview, err = inbox.PreviewInto(dst, data, inbox.MaxPreviewSourceSide)
+						preview, err = inbox.PreviewInto(dst, data, maxSide)
 					}
 				}
 			}
@@ -177,6 +194,10 @@ func RefreshMedia(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key i
 	// Negative cache prevents repeated retries on expired or unsupported media.
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if compact && len(preview) == 0 {
+		// A short turn cannot decide whether the regular download will work.
+		return errors.New("preview needs the regular media budget")
 	}
 	return s.FinishMedia(ctx, key, preview, checked)
 }

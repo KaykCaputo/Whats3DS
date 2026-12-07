@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
+	"runtime/metrics"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +26,10 @@ const historyPageSize = 24
 type historyFeed struct {
 	importing     atomic.Bool
 	budget        chan struct{}
+	previewTurn   chan chan struct{}
+	nextPreview   time.Time
+	batchCount    int
+	startedAt     time.Time
 	finished      chan error
 	chat          string
 	anchor        inbox.Message
@@ -40,22 +46,73 @@ type historyFeed struct {
 func (h *historyFeed) attach(c *whatsmeow.Client) {
 	h.finished = make(chan error, 1)
 	h.budget = make(chan struct{}, 1)
+	h.previewTurn = make(chan chan struct{})
 	c.ConsoleAcquireSyncBudget = h.acquire
 	c.ConsoleHistoryStarted = func() {
 		h.budget <- struct{}{}
+		h.batchCount = 0
+		h.startedAt = time.Now()
 		h.importing.Store(true)
 		fmt.Fprintln(os.Stdout, "History sync started")
 	}
+	c.ConsoleHistoryBatch = h.betweenBatches
 	c.ConsoleHistoryFinished = func(notification *waE2E.HistorySyncNotification, err error) {
 		h.importing.Store(false)
 		<-h.budget
-		fmt.Fprintf(os.Stdout, "History sync finished: type=%d success=%t\n", notification.GetSyncType(), err == nil)
+		fmt.Fprintf(os.Stdout, "History sync finished: type=%d success=%t batches=%d ms=%d\n",
+			notification.GetSyncType(), err == nil, h.batchCount, time.Since(h.startedAt).Milliseconds())
 		if notification.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
 			select {
 			case h.finished <- err:
 			default:
 			}
 		}
+	}
+}
+
+// Let one small network preview run after a committed batch. Keep the main
+// memory slot occupied so full photos and app-state downloads cannot overlap.
+func (h *historyFeed) betweenBatches(ctx context.Context) {
+	h.batchCount++
+	if ctx.Err() != nil || time.Now().Before(h.nextPreview) {
+		return
+	}
+	select {
+	case done := <-h.previewTurn:
+		<-done
+		h.nextPreview = time.Now().Add(500 * time.Millisecond)
+	default:
+	}
+}
+
+func (h *historyFeed) withPreviewTurn(ctx context.Context, compact, regular func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	select {
+	case h.budget <- struct{}{}:
+		defer func() { <-h.budget }()
+		work, cancel := context.WithTimeout(ctx, 18*time.Second)
+		defer cancel()
+		return regular(work)
+	case h.previewTurn <- done:
+		samples := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+		metrics.Read(samples)
+		used := samples[0].Value.Uint64() - samples[1].Value.Uint64()
+		ok := false
+		if int64(used)+(2<<20) < debug.SetMemoryLimit(-1) {
+			work, cancel := context.WithTimeout(ctx, 4*time.Second)
+			ok = compact(work) == nil
+			cancel()
+		}
+		close(done)
+		if ok {
+			return nil
+		}
+		return h.withBudget(ctx, 18*time.Second, regular)
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -113,14 +170,14 @@ func (h *historyFeed) retry(now time.Time) {
 
 func (h *historyFeed) step(ctx context.Context, s inbox.Store, now time.Time, chat string, online, manual bool, requests chan<- string, sent <-chan historyRequest) string {
 	if h.chat != chat {
-		h.chat, h.exhausted, h.next, h.retryDelay = chat, false, now.Add(4*time.Second), 0
+		h.chat, h.exhausted, h.next, h.retryDelay = chat, false, now.Add(time.Second), 0
 	}
 	if manual {
 		h.exhausted, h.next, h.retryDelay = false, now, 0
 	}
 	select {
 	case result := <-sent:
-		if result.chat != h.chat {
+		if result.err != nil && result.chat != h.chat {
 			h.waiting = false
 		} else if result.err != nil {
 			h.retry(now)
@@ -151,7 +208,7 @@ func (h *historyFeed) step(ctx context.Context, s inbox.Store, now time.Time, ch
 				h.retry(now)
 			} else {
 				h.waiting, h.exhausted, h.retryDelay = false, !advanced, 0
-				h.next = now.Add(2 * time.Second)
+				h.next = now.Add(350 * time.Millisecond)
 			}
 		}
 	}

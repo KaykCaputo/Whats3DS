@@ -152,7 +152,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				if err != nil {
 					break
 				}
-				time.Sleep(time.Millisecond)
+				runtime.Gosched()
 			}
 			if err != nil {
 				break
@@ -256,7 +256,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 					if err != nil {
 						break
 					}
-					time.Sleep(time.Millisecond)
+					runtime.Gosched()
 				}
 				if err != nil {
 					break
@@ -282,7 +282,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				if err != nil {
 					break
 				}
-				time.Sleep(time.Millisecond)
+				runtime.Gosched()
 			}
 			if err != nil {
 				break

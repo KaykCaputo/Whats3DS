@@ -61,3 +61,62 @@ func TestPhotoWaitIsCancellableBeforeDownload(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestHistoryYieldsToACompactPreviewBetweenBatches(t *testing.T) {
+	h := historyFeed{
+		budget:      make(chan struct{}, 1),
+		previewTurn: make(chan chan struct{}),
+	}
+	h.budget <- struct{}{}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	previewDone := make(chan error, 1)
+	go func() {
+		previewDone <- h.withPreviewTurn(ctx, func(work context.Context) error {
+			if len(h.budget) != 1 {
+				return errors.New("history released the full memory slot for a compact preview")
+			}
+			deadline, ok := work.Deadline()
+			if !ok || time.Until(deadline) > 4*time.Second {
+				return errors.New("compact preview needs a short deadline")
+			}
+			return nil
+		}, func(context.Context) error {
+			return errors.New("full preview ran while a history batch owned the slot")
+		})
+	}()
+	for {
+		h.betweenBatches(ctx)
+		select {
+		case err := <-previewDone:
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("history did not grant a turn to the queued preview")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func TestHistoryRequestsFirstPageAfterShortIdle(t *testing.T) {
+	h := historyFeed{}
+	requests := make(chan string, 1)
+	sent := make(chan historyRequest)
+	now := time.Unix(100, 0)
+	h.step(t.Context(), inbox.Store{}, now, "chat", true, false, requests, sent)
+	if len(requests) != 0 {
+		t.Fatal("changing chats requested history immediately")
+	}
+	h.step(t.Context(), inbox.Store{}, now.Add(time.Second), "chat", true, false, requests, sent)
+	select {
+	case got := <-requests:
+		if got != "chat" {
+			t.Fatalf("requested %q, want chat", got)
+		}
+	default:
+		t.Fatal("history did not start after one second")
+	}
+}

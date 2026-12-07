@@ -59,6 +59,8 @@ func chatTime(stamp int64) string {
 func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s inbox.Store, once *whatsapp.OncePhotos, feed *historyFeed, reports chan error) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	started := time.Now()
+	var firstChat, firstPreview bool
 	var missedHeartbeat atomic.Bool
 	healthHandler := c.AddEventHandler(func(event any) {
 		switch event.(type) {
@@ -98,6 +100,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	pinSyncDone := make(chan bool, 1)
 	historyRequests := make(chan string, 1)
 	historySent := make(chan historyRequest, 1)
+	historyStopped := make(chan struct{})
 	repairNow := make(chan struct{}, 1)
 	repairDone := make(chan bool, 1)
 	done := make(chan struct{})
@@ -158,15 +161,6 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					case reports <- errors.New("Could not refresh contacts or pins"):
 					default:
 					}
-				}
-			case jid := <-historyRequests:
-				work, stop := context.WithTimeout(ctx, 15*time.Second)
-				result := requestHistory(work, c, s, jid)
-				stop()
-				select {
-				case historySent <- result:
-				case <-ctx.Done():
-					return
 				}
 			case request := <-onceJobs:
 				work, stop := context.WithTimeout(ctx, 20*time.Second)
@@ -230,9 +224,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					ready, err = whatsapp.RefreshEmbeddedPreview(job.ctx, s, job.key, pixels)
 					result.embeddedMiss = err == nil && !ready
 				} else {
-					err = feed.withBudget(job.ctx, 18*time.Second, func(work context.Context) error {
-						return whatsapp.RefreshMedia(work, c, s, job.key, pixels)
-					})
+					err = feed.withPreviewTurn(job.ctx,
+						func(work context.Context) error {
+							return whatsapp.RefreshCompactMedia(work, c, s, job.key, pixels)
+						},
+						func(work context.Context) error {
+							return whatsapp.RefreshMedia(work, c, s, job.key, pixels)
+						})
 				}
 				clear(pixels)
 				if err != nil && !errors.Is(err, context.Canceled) {
@@ -243,6 +241,24 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 				select {
 				case mediaDone <- result:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer close(historyStopped)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case jid := <-historyRequests:
+				work, stop := context.WithTimeout(ctx, 15*time.Second)
+				result := requestHistory(work, c, s, jid)
+				stop()
+				select {
+				case historySent <- result:
 				case <-ctx.Done():
 					return
 				}
@@ -275,6 +291,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		cancel()
 		<-done
 		<-mediaStopped
+		<-historyStopped
 		viewer.close()
 		select {
 		case result := <-viewerDone:
@@ -726,9 +743,11 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			default:
 			}
 		}
-		if online && !composing && !pinSyncPending && !repairPending && !pending && now.Sub(lastInput) >= time.Second || key&0x100000 != 0 || feed.waiting {
-			allowed := online && viewer.ctx == nil && !recovering && !composing && !pinSyncPending && !repairPending && !pending && !mediaPending && !avatarPending && !oncePending && now.After(backgroundAt)
-			newStatus := feed.step(ctx, s, now, selected, allowed, key&0x100000 != 0, historyRequests, historySent)
+		manualHistory := key&0x100000 != 0
+		allowedHistory := online && viewer.ctx == nil && !recovering && !composing && !pending &&
+			!oncePending && (manualHistory || now.Sub(lastInput) >= time.Second)
+		if allowedHistory || manualHistory || feed.waiting {
+			newStatus := feed.step(ctx, s, now, selected, allowedHistory, manualHistory, historyRequests, historySent)
 			if newStatus != historyStatus {
 				historyStatus = newStatus
 				viewDirty = true
@@ -812,6 +831,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			var pictureCandidate inbox.MediaKey
 			var pictureKind int
 			var pictureEmbedded bool
+			var visiblePreviews int
 			previewRetryAt = time.Time{}
 			imageTarget = inbox.MediaKey{}
 			scopeChanged := layoutChat != selected
@@ -947,6 +967,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 							if preview, err := s.CachedPreview(ctx, mediaKey); err == nil && len(preview) > 0 {
 								inbox.PutViewMedia(photos, int(slot), preview)
 								slot++
+								visiblePreviews++
 								entry.PreviewSlot = slot
 							}
 						} else {
@@ -1011,6 +1032,14 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				layoutChat, layoutIDs = selected, scopeIDs
 				layoutRevision++
 				render(unsafe.SliceData(packet), uint32(len(packet)), nil, layoutRevision, unsafe.SliceData(photos), uint32(len(photos)))
+				if !firstChat && view.ActiveName != "" {
+					firstChat = true
+					fmt.Printf("First chat submitted to renderer: ms=%d\n", time.Since(started).Milliseconds())
+				}
+				if !firstPreview && visiblePreviews > 0 {
+					firstPreview = true
+					fmt.Printf("First media preview submitted to renderer: ms=%d\n", time.Since(started).Milliseconds())
+				}
 				if lastPhotos == nil {
 					lastPhotos = make([]byte, inbox.ViewPhotoSize)
 				}
