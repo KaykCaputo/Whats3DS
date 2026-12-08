@@ -46,7 +46,7 @@ func TestHistoryRetriesWithoutReopening(t *testing.T) {
 
 func TestPhotoWaitIsCancellableBeforeDownload(t *testing.T) {
 	var viewer photoViewer
-	viewer.open(t.Context(), inbox.MediaKey{JID: "chat", ID: "photo"}, nil)
+	viewer.open(t.Context(), inbox.MediaKey{JID: "chat", ID: "photo"}, inbox.ViewerImage{})
 	if _, ok := viewer.ctx.Deadline(); ok {
 		t.Fatal("opening a viewer started the download timeout before it had memory")
 	}

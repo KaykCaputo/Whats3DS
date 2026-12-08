@@ -11,6 +11,8 @@ import (
 	"io"
 	"time"
 	"unsafe"
+
+	"whats3ds/internal/inbox"
 )
 
 // The Go pool owns one connection. The console host owns its SQLite statements.
@@ -66,14 +68,12 @@ type result struct{ id, count int64 }
 func (r result) LastInsertId() (int64, error) { return r.id, nil }
 func (r result) RowsAffected() (int64, error) { return r.count, nil }
 
-var errSQLiteMemory = errors.New("SQLite ran out of memory")
-
 func sqlError(code int32) error {
 	if code == 0 {
 		return nil
 	}
 	if code&0xff == 7 {
-		return errSQLiteMemory
+		return inbox.ErrStorageMemory
 	}
 	return fmt.Errorf("SQLite error %d", code)
 }

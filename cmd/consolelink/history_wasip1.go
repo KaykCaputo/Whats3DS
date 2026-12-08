@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"sync/atomic"
@@ -28,6 +29,8 @@ type historyFeed struct {
 	budget        chan struct{}
 	previewTurn   chan chan struct{}
 	nextPreview   time.Time
+	nextCollect   time.Time
+	lowMemory     bool
 	batchCount    int
 	startedAt     time.Time
 	finished      chan error
@@ -44,10 +47,15 @@ type historyFeed struct {
 }
 
 func (h *historyFeed) attach(c *whatsmeow.Client) {
+	_, reserved := guestMemoryReservation()
+	h.lowMemory = reserved < 432
 	h.finished = make(chan error, 1)
 	h.budget = make(chan struct{}, 1)
 	h.previewTurn = make(chan chan struct{})
 	c.ConsoleAcquireSyncBudget = h.acquire
+	if h.lowMemory {
+		c.ConsoleAppStateCheckpoint = h.collectIfNeeded
+	}
 	c.ConsoleHistoryStarted = func() {
 		h.budget <- struct{}{}
 		h.batchCount = 0
@@ -55,6 +63,7 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 		h.importing.Store(true)
 		fmt.Fprintln(os.Stdout, "History sync started")
 	}
+	c.ConsoleHistoryFile = openHistoryFile
 	c.ConsoleHistoryBatch = h.betweenBatches
 	c.ConsoleHistoryFinished = func(notification *waE2E.HistorySyncNotification, err error) {
 		h.importing.Store(false)
@@ -70,11 +79,16 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 	}
 }
 
-// Let one small network preview run after a committed batch. Keep the main
+// Let one compact preview run after a committed batch. Keep the main
 // memory slot occupied so full photos and app-state downloads cannot overlap.
 func (h *historyFeed) betweenBatches(ctx context.Context) {
 	h.batchCount++
-	if ctx.Err() != nil || time.Now().Before(h.nextPreview) {
+	now := time.Now()
+	if ctx.Err() != nil {
+		return
+	}
+	h.collectIfNeeded()
+	if now.Before(h.nextPreview) {
 		return
 	}
 	select {
@@ -85,9 +99,19 @@ func (h *historyFeed) betweenBatches(ctx context.Context) {
 	}
 }
 
+func (h *historyFeed) collectIfNeeded() {
+	if h.lowMemory && !time.Now().Before(h.nextCollect) && !mediaMemoryAvailable(1<<20) {
+		runtime.GC()
+		h.nextCollect = time.Now().Add(2 * time.Second)
+	}
+}
+
 func (h *historyFeed) withPreviewTurn(ctx context.Context, compact, regular func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if compact == nil {
+		return h.withBudget(ctx, 18*time.Second, regular)
 	}
 	done := make(chan struct{})
 	select {
@@ -97,11 +121,8 @@ func (h *historyFeed) withPreviewTurn(ctx context.Context, compact, regular func
 		defer cancel()
 		return regular(work)
 	case h.previewTurn <- done:
-		samples := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
-		metrics.Read(samples)
-		used := samples[0].Value.Uint64() - samples[1].Value.Uint64()
 		ok := false
-		if int64(used)+(2<<20) < debug.SetMemoryLimit(-1) {
+		if mediaMemoryAvailable(512 << 10) {
 			work, cancel := context.WithTimeout(ctx, 4*time.Second)
 			ok = compact(work) == nil
 			cancel()
@@ -116,11 +137,25 @@ func (h *historyFeed) withPreviewTurn(ctx context.Context, compact, regular func
 	}
 }
 
+func mediaMemoryAvailable(headroom int64) bool {
+	samples := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(samples)
+	used := int64(samples[0].Value.Uint64() - samples[1].Value.Uint64())
+	return used+headroom < debug.SetMemoryLimit(-1)
+}
+
 // Let a waiting pin or media job use the working memory between history
 // notifications. Acquiring the slot is cancellable when a view closes.
 func (h *historyFeed) acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case h.budget <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-h.budget
+			return nil, err
+		}
 		return func() { <-h.budget }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -144,10 +179,15 @@ type historyRequest struct {
 	err    error
 }
 
+var errHistoryWindow = errors.New("reached the 30-day history limit")
+
 func requestHistory(ctx context.Context, c *whatsmeow.Client, s inbox.Store, chat string) historyRequest {
 	anchor, err := s.OldestMessage(ctx, chat)
 	if err != nil {
 		return historyRequest{chat: chat, err: err}
+	}
+	if anchor.Stamp <= inbox.HistoryCutoff(time.Now()) {
+		return historyRequest{chat: chat, err: errHistoryWindow}
 	}
 	jid, err := types.ParseJID(chat)
 	if err != nil {
@@ -179,6 +219,8 @@ func (h *historyFeed) step(ctx context.Context, s inbox.Store, now time.Time, ch
 	case result := <-sent:
 		if result.err != nil && result.chat != h.chat {
 			h.waiting = false
+		} else if errors.Is(result.err, errHistoryWindow) {
+			h.waiting, h.exhausted = false, true
 		} else if result.err != nil {
 			h.retry(now)
 			if manual && errors.Is(result.err, sql.ErrNoRows) {

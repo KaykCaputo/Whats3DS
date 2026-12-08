@@ -14,15 +14,129 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 	"whats3ds/internal/inbox"
 )
+
+func TestDeletedChatDoesNotReturnWithHistory(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	account := types.NewJID("123", types.DefaultUserServer)
+	chat := types.NewJID("456", types.DefaultUserServer)
+	s := inbox.Store{DB: db, Account: account.String()}
+	ctx := t.Context()
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(&store.Device{ID: &account}, nil)
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	dispatch := client.DangerousInternals().DispatchEvent
+	base := time.Now().Add(-time.Hour).Unix()
+	deliver := func(id string, stamp int64) {
+		t.Helper()
+		if dispatch(&events.Message{
+			Info:    types.MessageInfo{ID: id, Timestamp: time.Unix(base+stamp, 0), MessageSource: types.MessageSource{Chat: chat}},
+			Message: &waE2E.Message{Conversation: new("Hi")},
+		}) {
+			t.Fatal("message event failed")
+		}
+	}
+	deliver("old", 100)
+	deliver("also-old", 101)
+	if dispatch(&events.DeleteChat{
+		JID: chat, Timestamp: time.Unix(base+200, 0),
+		Action: &waSyncAction.DeleteChatAction{MessageRange: &waSyncAction.SyncActionMessageRange{LastMessageTimestamp: new(base + 101)}},
+	}) {
+		t.Fatal("delete event failed")
+	}
+	if dispatch(&events.HistorySync{Data: &waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{{
+		ID: new(chat.String()), LastMsgTimestamp: new(uint64(base + 101)),
+		Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+			Key:     &waCommon.MessageKey{RemoteJID: new(chat.String()), ID: new("old"), FromMe: new(false)},
+			Message: &waE2E.Message{Conversation: new("Hi")}, MessageTimestamp: new(uint64(base + 100)),
+		}}},
+	}}}}) {
+		t.Fatal("history event failed")
+	}
+	for _, table := range []string{"ui_chats", "ui_messages"} {
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s still contains %d rows after deletion and replay, err = %v", table, count, err)
+		}
+	}
+	deliver("new", 150)
+	if dispatch(&events.DeleteForMe{ChatJID: chat, MessageID: "new", Timestamp: time.Unix(base+201, 0)}) {
+		t.Fatal("message deletion failed")
+	}
+	deliver("new", 150)
+	deliver("newer", 180)
+	messages, err := s.Messages(ctx, chat.String(), 0)
+	if err != nil || len(messages) != 1 || messages[0].ID != "newer" {
+		t.Fatalf("unexpected messages after deletion: %+v, err = %v", messages, err)
+	}
+}
+
+func TestDeletingMessagePreservesPinnedConversationOrder(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
+CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	account := types.NewJID("123", types.DefaultUserServer)
+	first := types.NewJID("456", types.DefaultUserServer).String()
+	second := types.NewJID("789", types.DefaultUserServer).String()
+	s := inbox.Store{DB: db, Account: account.String()}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []string{first, second} {
+		if _, err := db.Exec(`INSERT INTO whatsmeow_chat_settings(our_jid,chat_jid,pinned) VALUES(?,?,1)`, account.String(), chat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := time.Now().Add(-time.Hour).Unix()
+	for _, message := range []inbox.Message{
+		{JID: first, ID: "latest", Body: "latest", Stamp: base + 300},
+		{JID: second, ID: "second-latest", Body: "second", Stamp: base + 200},
+	} {
+		if err := s.Save(ctx, db, message, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := s.Chats(ctx, 0, 0, "")
+	if err != nil || len(before) < 2 || before[0].JID != first {
+		t.Fatalf("initial pinned order = %+v, err = %v", before, err)
+	}
+	if err := s.ApplyDeletion(ctx, db, first, "latest", base+301); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.Chats(ctx, 0, 0, "")
+	if err != nil || len(after) < 2 || after[0].JID != first {
+		t.Fatalf("pinned order changed after deleting latest message: %+v, err = %v", after, err)
+	}
+}
 
 func TestVisibleEmbeddedPreviewWorksOffline(t *testing.T) {
 	db, err := sql.Open("sqlite3", ":memory:")
@@ -83,7 +197,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	account := types.NewJID("123", types.DefaultUserServer)
@@ -95,6 +209,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	client := NewClient(&store.Device{ID: &account}, nil)
 	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) })
 	dispatch := client.DangerousInternals().DispatchEvent
+	base := time.Now().Add(-time.Hour).Unix()
 	assertUnread := func(want int) {
 		t.Helper()
 		var got int
@@ -106,7 +221,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	deliver := func(id string, stamp int64) {
 		t.Helper()
 		if dispatch(&events.Message{
-			Info:    types.MessageInfo{ID: id, Timestamp: time.Unix(stamp, 0), MessageSource: types.MessageSource{Chat: chat}},
+			Info:    types.MessageInfo{ID: id, Timestamp: time.Unix(base+stamp, 0), MessageSource: types.MessageSource{Chat: chat}},
 			Message: &waE2E.Message{Conversation: new("Hi")},
 		}) {
 			t.Fatal("message was not saved")
@@ -115,7 +230,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	history := &events.HistorySync{Data: &waHistorySync.HistorySync{
 		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
 		Conversations: []*waHistorySync.Conversation{{
-			ID: new(chat.String()), LastMsgTimestamp: new(uint64(100)), UnreadCount: new(uint32(2)),
+			ID: new(chat.String()), LastMsgTimestamp: new(uint64(base + 100)), UnreadCount: new(uint32(2)),
 		}},
 	}}
 	dispatch(history)
@@ -125,7 +240,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	dispatch(&events.MarkChatAsRead{
 		JID: chat,
 		Action: &waSyncAction.MarkChatAsReadAction{
-			Read: new(true), MessageRange: &waSyncAction.SyncActionMessageRange{LastMessageTimestamp: new(int64(100))},
+			Read: new(true), MessageRange: &waSyncAction.SyncActionMessageRange{LastMessageTimestamp: new(base + 100)},
 		},
 	})
 	assertUnread(1)
@@ -211,7 +326,7 @@ func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T
 	if !dispatch(event) || storageErr == nil {
 		t.Fatal("acknowledged a failed inbox write")
 	}
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: account.String()}
@@ -235,6 +350,113 @@ func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T
 	var unread int
 	if err := db.QueryRow("SELECT unread FROM ui_chats WHERE account=? AND jid=?", s.Account, chat.String()).Scan(&unread); err != nil || unread != 1 {
 		t.Fatalf("replayed unread count = %d, err = %v", unread, err)
+	}
+}
+
+func TestHistoryRetentionPreservesPinnedOrderAndRecentMessages(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
+CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	account := types.NewJID("123", types.DefaultUserServer)
+	s := inbox.Store{DB: db, Account: account.String()}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pinned, olderPin, recent := "456@s.whatsapp.net", "654@s.whatsapp.net", "789@s.whatsapp.net"
+	cutoff := inbox.HistoryCutoff(time.Now())
+	for _, msg := range []inbox.Message{
+		{JID: pinned, ID: "expired", Body: "Old photo", Stamp: cutoff - 1},
+		{JID: olderPin, ID: "older-pin", Body: "Older pin, newer message", Stamp: cutoff + 120},
+		{JID: recent, ID: "latest", Body: "Most recent", Stamp: cutoff + 180},
+	} {
+		if err := s.Save(ctx, db, msg, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SaveMedia(ctx, db, inbox.MediaKey{JID: pinned, ID: "expired"}, inbox.Media{Kind: 1, Embedded: []byte{1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveReceipt(ctx, db, pinned, "expired", inbox.ReceiptRead); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveHistoryPin(ctx, db, olderPin, 100); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(&store.Device{ID: &account}, nil)
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	historyMessage := func(id string, stamp int64) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:     &waCommon.MessageKey{RemoteJID: new(pinned), ID: new(id), FromMe: new(false)},
+			Message: &waE2E.Message{Conversation: new("From history")}, MessageTimestamp: new(uint64(stamp)),
+		}}
+	}
+	if client.DangerousInternals().DispatchEvent(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		Conversations: []*waHistorySync.Conversation{{
+			ID: new(pinned), Name: new("Pinned conversation"), Pinned: new(uint32(200)),
+			Messages: []*waHistorySync.HistorySyncMsg{historyMessage("outside-window", cutoff-60), historyMessage("inside-window", cutoff+60)},
+		}},
+	}}) {
+		t.Fatal("failed to import history")
+	}
+	if more, err := s.ExpireMessages(ctx, cutoff); err != nil || !more {
+		t.Fatalf("expire batch = %t, %v", more, err)
+	}
+	if more, err := s.ExpireMessages(ctx, cutoff); err != nil || more {
+		t.Fatalf("unexpected second batch = %t, %v", more, err)
+	}
+	msgs, err := s.Messages(ctx, pinned, 0)
+	if err != nil || len(msgs) != 1 || msgs[0].ID != "inside-window" {
+		t.Fatalf("retained messages = %+v, err = %v", msgs, err)
+	}
+	chats, err := s.Chats(ctx, 0, 0, "")
+	if err != nil || len(chats) != 3 || chats[0].JID != pinned || chats[0].Name != "Pinned conversation" || chats[1].JID != olderPin || chats[2].JID != recent {
+		t.Fatalf("ordered conversations = %+v, err = %v", chats, err)
+	}
+	for _, table := range []string{"ui_media", "ui_receipts"} {
+		var count int
+		if err := db.QueryRow(`SELECT count(*) FROM ` + table + ` WHERE id='expired'`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s retains %d expired rows, err = %v", table, count, err)
+		}
+	}
+}
+
+func TestInboxTransactionRetriesAfterRollingBack(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE messages (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	attempts := 0
+	err = transaction(ctx, db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO messages VALUES ('message')`); err != nil {
+			return err
+		}
+		attempts++
+		if attempts == 1 {
+			return inbox.ErrStorageMemory
+		}
+		return nil
+	})
+	var count int
+	if err != nil || attempts != 2 {
+		t.Fatalf("transaction attempts = %d, err = %v", attempts, err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM messages`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("saved messages = %d, err = %v", count, err)
 	}
 }
 

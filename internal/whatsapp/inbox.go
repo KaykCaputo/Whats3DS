@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -21,6 +24,29 @@ import (
 
 func supported(j types.JID) bool {
 	return j.User != "" && (j.Server == "s.whatsapp.net" || j.Server == "lid" || j.Server == "g.us")
+}
+
+// StarMessage builds a patch from the saved message identity. Group messages
+// need their actual participant instead of the group's JID in the star index.
+func StarMessage(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey) error {
+	chat, err := types.ParseJID(key.JID)
+	if err != nil || !supported(chat) || key.ID == "" {
+		return errors.New("message unavailable")
+	}
+	var outgoing bool
+	var participant string
+	if err := s.DB.QueryRowContext(ctx, `SELECT outgoing,sender_jid FROM ui_messages
+WHERE account=? AND jid=? AND id=?`, s.Account, key.JID, key.ID).Scan(&outgoing, &participant); err != nil {
+		return err
+	}
+	sender := chat
+	if chat.Server == types.GroupServer && !outgoing {
+		sender, err = types.ParseJID(participant)
+		if err != nil || !supported(sender) {
+			return errors.New("message sender unavailable")
+		}
+	}
+	return c.SendAppState(ctx, appstate.BuildStar(chat, sender, key.ID, outgoing, true))
 }
 func name(c types.ContactInfo) (string, int) {
 	for _, v := range []struct {
@@ -49,8 +75,11 @@ func body(m *waE2E.Message) string {
 	if t := m.GetVideoMessage(); t != nil {
 		return "[Video] " + t.GetCaption()
 	}
-	if m.GetAudioMessage() != nil {
-		return "[Audio]"
+	if audio := m.GetAudioMessage(); audio != nil {
+		if audio.GetPTT() {
+			return fmt.Sprintf("[Voice message] %ds", audio.GetSeconds())
+		}
+		return fmt.Sprintf("[Audio file] %ds", audio.GetSeconds())
 	}
 	if m.GetStickerMessage() != nil {
 		return "[Sticker]"
@@ -60,11 +89,29 @@ func body(m *waE2E.Message) string {
 	}
 	return ""
 }
+func revokedMessageID(message *waE2E.Message) string {
+	protocol := message.GetProtocolMessage()
+	if protocol != nil && protocol.Type != nil && protocol.GetType() == waE2E.ProtocolMessage_REVOKE {
+		return protocol.GetKey().GetID()
+	}
+	return ""
+}
+
 func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message, live bool) error {
 	if e == nil || !supported(e.Info.Chat) {
 		return nil
 	}
-	j := e.Info.Chat.ToNonAD().String()
+	j, err := inbox.Canonical(ctx, q, e.Info.Chat.ToNonAD().String())
+	if err != nil {
+		return err
+	}
+	if id := revokedMessageID(e.Message); id != "" {
+		return s.ApplyDeletion(ctx, q, j, id, e.Info.Timestamp.Unix())
+	}
+	deleted, err := s.MessageDeleted(ctx, q, j, e.Info.ID, e.Info.Timestamp.Unix())
+	if err != nil || deleted {
+		return err
+	}
 
 	if !e.Info.IsFromMe && !e.Info.IsGroup {
 		if err := s.Name(ctx, q, j, e.Info.PushName, 2); err != nil {
@@ -74,7 +121,13 @@ func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message,
 	if err := s.Save(ctx, q, inboxMessage(j, e), live); err != nil {
 		return err
 	}
-	return captureMedia(ctx, s, q, e)
+	if err := captureMedia(ctx, s, q, e, false); err != nil {
+		return err
+	}
+	if sticker := e.Message.GetStickerMessage(); (live || e.Info.IsFromMe) && sticker != nil && !e.Info.Timestamp.IsZero() {
+		return storeRecentSticker(ctx, s, q, sticker, e.Info.Timestamp.UnixMilli())
+	}
+	return nil
 }
 
 func inboxMessage(jid string, e *events.Message) inbox.Message {
@@ -99,8 +152,25 @@ func messageBody(e *events.Message) string {
 	return body(e.Message)
 }
 
+func deleteConversation(ctx context.Context, s inbox.Store, jid types.JID, messages *waSyncAction.SyncActionMessageRange, at time.Time) error {
+	stamp := max(messages.GetLastMessageTimestamp(), messages.GetLastSystemMessageTimestamp())
+	if stamp <= 0 {
+		stamp = at.Unix()
+	}
+	if !supported(jid) || stamp <= 0 {
+		return nil
+	}
+	return transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		return s.ApplyDeletion(ctx, tx, jid.ToNonAD().String(), "", stamp)
+	})
+}
+
 // AttachInbox registers before connection so early history and messages are not lost.
 func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error)) uint32 {
+	var stickerHistoryMu sync.Mutex
+	var stickerNotification *waE2E.HistorySyncNotification
+	var stickerAccount string
+	var favoriteOffset int
 	return c.AddEventHandlerWithSuccessStatus(func(event any) bool {
 		if ctx.Err() != nil || c.Store.ID == nil {
 			return true
@@ -109,18 +179,38 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 		var err error
 		switch e := event.(type) {
 		case *events.Message:
+			if !e.Info.Timestamp.IsZero() && e.Info.Timestamp.Unix() < inbox.HistoryCutoff(time.Now()) {
+				return true
+			}
 			once.Remember(e)
-			// Keep the decrypted event alive for a retry if storage is briefly busy.
-			for attempt := 0; attempt < 2; attempt++ {
-				err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
-				if err == nil || ctx.Err() != nil || attempt == 1 {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
+			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
+		case *events.AppState:
+			if len(e.Index) >= 2 && e.Index[0] == appstate.IndexFavoriteSticker {
+				err = applyStickerFavorite(ctx, s, e.Index[1], e.GetStickerAction(), e.GetTimestamp())
+			} else if len(e.Index) >= 2 && e.Index[0] == appstate.IndexRemoveRecentSticker {
+				err = removeRecentSticker(ctx, s, db, e.GetRemoveRecentStickerAction().GetLastStickerSentTS())
 			}
 		case *events.HistorySync:
 			if e.Data == nil {
 				return true
+			}
+			cutoff := inbox.HistoryCutoff(time.Now())
+			if len(e.Data.GetFavoriteStickers()) > 0 || len(e.Data.GetRecentStickers()) > 0 {
+				fmt.Printf("Sticker catalog history: favorites=%d recent=%d\n", len(e.Data.GetFavoriteStickers()), len(e.Data.GetRecentStickers()))
+				stickerHistoryMu.Lock()
+				if e.Notification == nil || e.Notification != stickerNotification || stickerAccount != s.Account {
+					stickerNotification, stickerAccount, favoriteOffset = e.Notification, s.Account, 0
+				}
+				err = transaction(ctx, db, func(tx *sql.Tx) error {
+					return importPhoneStickers(ctx, s, tx, e.Data, favoriteOffset)
+				})
+				if err == nil {
+					favoriteOffset += len(e.Data.GetFavoriteStickers())
+				}
+				stickerHistoryMu.Unlock()
+				if err != nil {
+					break
+				}
 			}
 			contacts := e.Data.GetInlineContacts()
 			for start := 0; start < len(contacts); start += 24 {
@@ -175,44 +265,57 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				// Name, pin, and the first messages share a transaction. Resolve
 				// the conversation once per batch in case an alias arrived.
 				messages := conv.GetMessages()
-				for start := 0; start == 0 || start < len(messages); start += 24 {
-					end := min(start+24, len(messages))
+				for start, batch := 0, 24; ; {
+					end := min(start+batch, len(messages))
 					err = transaction(ctx, db, func(tx *sql.Tx) error {
 						thread, err := inbox.Canonical(ctx, tx, jid.ToNonAD().String())
 						if err != nil {
 							return err
 						}
-						if err = s.Name(ctx, tx, thread, n, rank); err != nil {
-							return err
+						historyStamp := int64(conv.GetLastMsgTimestamp())
+						if historyStamp == 0 {
+							historyStamp = int64(conv.GetConversationTimestamp())
 						}
-						if start == 0 && conv.Pinned != nil {
-							if err = s.SaveHistoryPin(ctx, tx, thread, conv.GetPinned()); err != nil {
-								return err
-							}
-						}
-						latest := int64(conv.GetLastMsgTimestamp())
-						if latest == 0 {
-							latest = int64(conv.GetConversationTimestamp())
-						}
-						historyStamp := latest
+						var latest int64
 						var pushName string
 						for _, hm := range messages[start:end] {
-							if hm.GetMessage() == nil {
+							item := hm.GetMessage()
+							if item == nil || int64(item.GetMessageTimestamp()) < cutoff {
 								continue
 							}
-							event, err := c.ParseWebMessage(jid, hm.GetMessage())
+							if item.GetMessageStubType() == waWeb.WebMessageInfo_REVOKE {
+								if id := item.GetKey().GetID(); id != "" {
+									if err := s.ApplyDeletion(ctx, tx, thread, id, int64(item.GetMessageTimestamp())); err != nil {
+										return err
+									}
+								}
+								continue
+							}
+							event, err := c.ParseWebMessage(jid, item)
 							if err != nil {
 								continue
 							}
 							if !event.Info.IsFromMe && !event.Info.IsGroup && event.Info.PushName != "" {
 								pushName = event.Info.PushName
 							}
+							if id := revokedMessageID(event.Message); id != "" {
+								if err := s.ApplyDeletion(ctx, tx, thread, id, event.Info.Timestamp.Unix()); err != nil {
+									return err
+								}
+								continue
+							}
 							message := inboxMessage(thread, event)
-							inserted, err := s.InsertMessage(ctx, tx, message)
+							deleted, err := s.MessageDeleted(ctx, tx, thread, message.ID, message.Stamp)
 							if err != nil {
 								return err
 							}
-							if inserted {
+							if deleted {
+								continue
+							}
+							if _, err := s.InsertMessage(ctx, tx, message); err != nil {
+								return err
+							}
+							if message.Body != "" {
 								latest = max(latest, message.Stamp)
 							}
 							if message.Outgoing && hm.GetMessage().Status != nil {
@@ -229,7 +332,22 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 									}
 								}
 							}
-							if err := captureMedia(ctx, s, tx, event); err != nil {
+							if err := captureMedia(ctx, s, tx, event, true); err != nil {
+								return err
+							}
+						}
+						deleted, err := s.MessageDeleted(ctx, tx, thread, "", historyStamp)
+						if err != nil {
+							return err
+						}
+						if deleted && latest == 0 {
+							return nil
+						}
+						if err := s.Name(ctx, tx, thread, n, rank); err != nil {
+							return err
+						}
+						if start == 0 && !deleted && conv.Pinned != nil {
+							if err := s.SaveHistoryPin(ctx, tx, thread, conv.GetPinned()); err != nil {
 								return err
 							}
 						}
@@ -238,7 +356,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 								return err
 							}
 						}
-						if start == 0 && e.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND &&
+						if start == 0 && !deleted && historyStamp >= cutoff && e.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND &&
 							(conv.UnreadCount != nil || conv.GetMarkedAsUnread()) {
 							unread := int(min(conv.GetUnreadCount(), 255))
 							if conv.GetMarkedAsUnread() {
@@ -253,9 +371,14 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 						}
 						return nil
 					})
-					if err != nil {
+					if errors.Is(err, inbox.ErrStorageMemory) && end-start > 1 {
+						batch = (end - start) / 2
+						continue
+					}
+					if err != nil || end == len(messages) {
 						break
 					}
+					start = end
 					runtime.Gosched()
 				}
 				if err != nil {
@@ -288,6 +411,16 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				break
 			}
 
+		case *events.DeleteChat:
+			err = deleteConversation(ctx, s, e.JID, e.Action.GetMessageRange(), e.Timestamp)
+		case *events.ClearChat:
+			err = deleteConversation(ctx, s, e.JID, e.Action.GetMessageRange(), e.Timestamp)
+		case *events.DeleteForMe:
+			if supported(e.ChatJID) && e.MessageID != "" {
+				err = transaction(ctx, db, func(tx *sql.Tx) error {
+					return s.ApplyDeletion(ctx, tx, e.ChatJID.ToNonAD().String(), e.MessageID, e.Timestamp.Unix())
+				})
+			}
 		case *events.Pin:
 			if supported(e.JID) && e.Action != nil {
 				err = s.ApplyPin(ctx, e.JID.ToNonAD().String(), e.Action.GetPinned(), e.Timestamp.Unix())
@@ -385,6 +518,22 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 	})
 }
 func transaction(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	err := transactionOnce(ctx, db, fn)
+	for _, delay := range []time.Duration{40 * time.Millisecond, 100 * time.Millisecond} {
+		if !errors.Is(err, inbox.ErrStorageMemory) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		err = transactionOnce(ctx, db, fn)
+	}
+	return err
+}
+
+func transactionOnce(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -482,7 +631,7 @@ func Send(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, text str
 		return s.Save(ctx, tx, inbox.Message{JID: jid, ID: res.ID, Body: text, Sender: "You", Stamp: res.Timestamp.Unix(), Outgoing: true}, false)
 	})
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrLocalAfterSend, err)
+		return fmt.Errorf("%w: %w", ErrLocalAfterSend, err)
 	}
 	return nil
 }
