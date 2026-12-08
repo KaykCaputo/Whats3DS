@@ -12,7 +12,7 @@ import (
 const AvatarSide = 40
 const PreviewSide = 48
 const PreviewBytes = PreviewSide * PreviewSide * 4
-const MaxPreviewSourceSide = 640
+const MaxPreviewSourceSide = 800
 
 func Thumbnail(data []byte) ([]byte, error) {
 	return thumbnail(data, make([]byte, AvatarSide*AvatarSide*3), MaxPreviewSourceSide, true)

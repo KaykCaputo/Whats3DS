@@ -17,6 +17,7 @@ type ViewerImage struct {
 	Width, Height int
 	Pixels        []byte
 	Preview       bool
+	Displayed     bool
 }
 
 // DecodeViewer keeps only screen-sized pixels after decoding the bounded source.
@@ -129,9 +130,9 @@ func (s Store) ImageDescriptor(ctx context.Context, key MediaKey) ([]byte, bool,
 	var descriptor []byte
 	var outgoing bool
 	var sender string
-	err := s.DB.QueryRowContext(ctx, `SELECT p.descriptor,m.outgoing,COALESCE(m.sender_jid,'') FROM ui_media p
-JOIN ui_messages m ON (m.account,m.jid,m.id)=(p.account,p.jid,p.id)
-WHERE p.account=? AND p.jid=? AND p.id=? AND p.kind=1`,
+	err := s.DB.QueryRowContext(ctx, `SELECT p.descriptor,m.outgoing,m.sender_jid FROM ui_messages m
+LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id) AND p.kind=1
+WHERE m.account=? AND m.jid=? AND m.id=?`,
 		s.Account, key.JID, key.ID).Scan(&descriptor, &outgoing, &sender)
 	return descriptor, outgoing, sender, err
 }
