@@ -39,10 +39,13 @@ AccessControlInfo:
     - APT:U
     - am:net
     - am:u
+    - cam:u
     - cfg:u
+    - csnd:SND
     - fs:USER
     - gsp::Gpu
     - hid:USER
+    - mic:u
     - ptm:sysm
     - soc:U
     - ssl:C
@@ -81,9 +84,12 @@ SystemControlInfo:
   # Match __stacksize__ in the 3DSX host.
   StackSize: 0x100000
   Dependency:
+    camera: 0x0004013000001602
     cfg: 0x0004013000001702
     gsp: 0x0004013000001C02
     hid: 0x0004013000001D02
+    mic: 0x0004013000002002
     ptm: 0x0004013000002202
+    csnd: 0x0004013000002702
     socket: 0x0004013000002E02
     ssl: 0x0004013000002F02
