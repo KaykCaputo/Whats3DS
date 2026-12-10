@@ -58,6 +58,14 @@ U32 i3_ctr11_updateclose(wasmModuleInstance *i, U32 accept) {
     return verified;
 }
 
+void i3_ctr13_updatediscard(wasmModuleInstance *i) {
+    if (download) i3_ctr11_updateclose(i, 0);
+    if (verified) {
+        verified = false;
+        unlink(partial);
+    }
+}
+
 static bool install_cia(void) {
     unlink(cia);
     if (rename(partial, cia) != 0) return false;

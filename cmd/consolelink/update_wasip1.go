@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 )
 
@@ -35,12 +36,134 @@ func updateWrite(data *byte, count uint32) uint32
 //go:wasmimport ctr updateclose
 func updateClose(verified uint32) uint32
 
+//go:wasmimport ctr updatescreen
+func updateScreen(stage uint32, message *byte, length uint32)
+
+//go:wasmimport ctr updatechoice
+func updateChoice() uint32
+
+const (
+	updateLeave uint32 = iota
+	updateChecking
+	updateOffer
+	updateDownloading
+	updateFailed
+	updateInstalling
+)
+
+const (
+	updateAccept = 1
+	updateSkip   = 2
+)
+
+const updateCheckInterval = 30 * time.Minute
+
 type updateAsset struct {
 	Name   string
+	Tag    string `json:"-"`
 	Size   int64
 	Digest string
 	URL    string `json:"browser_download_url"`
 }
+
+type updateCheck struct {
+	asset updateAsset
+	err   error
+}
+
+func (check updateCheck) status() string {
+	switch {
+	case check.err != nil:
+		return "Could not check for updates"
+	case check.asset.Name != "":
+		return "Update available"
+	default:
+		return "You're up to date"
+	}
+}
+
+func updatePackageName() string {
+	switch updateMode() {
+	case 1:
+		return "whats3ds.3dsx"
+	case 2:
+		return "whats3ds.cia"
+	default:
+		return ""
+	}
+}
+
+func showUpdateScreen(stage uint32, message string) {
+	updateScreen(stage, unsafe.StringData(message), uint32(len(message)))
+}
+
+func startupUpdate(ctx context.Context, client *http.Client, filename string) (check updateCheck, installing bool) {
+	if filename == "" {
+		return updateCheck{}, false
+	}
+	defer func() {
+		if !installing {
+			showUpdateScreen(updateLeave, "")
+		}
+	}()
+	showUpdateScreen(updateChecking, "")
+	work, stop := context.WithTimeout(ctx, 8*time.Second)
+	check.asset, check.err = checkUpdate(work, client, filename)
+	stop()
+	if check.err != nil {
+		fmt.Printf("Startup update check: %v\n", check.err)
+	}
+	if check.asset.Name == "" {
+		return check, false
+	}
+
+	showUpdateScreen(updateOffer, fmt.Sprintf("v%s  >  %s", appVersion, check.asset.Tag))
+	for ctx.Err() == nil {
+		switch updateChoice() {
+		case updateAccept:
+			if err := downloadStartupUpdate(ctx, client, check.asset); err == nil {
+				showUpdateScreen(updateInstalling, "")
+				return check, true
+			} else if errors.Is(err, context.Canceled) {
+				return check, false
+			} else {
+				fmt.Printf("Startup update download: %v\n", err)
+				showUpdateScreen(updateFailed, "")
+			}
+		case updateSkip:
+			return check, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return check, false
+}
+
+func downloadStartupUpdate(ctx context.Context, client *http.Client, asset updateAsset) error {
+	showUpdateScreen(updateDownloading, asset.Tag)
+	work, stop := context.WithTimeout(ctx, 10*time.Minute)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- downloadUpdate(work, client, asset) }()
+	for {
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+		if updateChoice() == updateSkip {
+			stop()
+			// Finish the transfer cleanup before reusing the native TLS slots.
+			// If completion won the race, discard the staged package as well.
+			<-done
+			discardUpdate()
+			return context.Canceled
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+//go:wasmimport ctr updatediscard
+func discardUpdate()
 
 type updateRelease struct {
 	Tag    string `json:"tag_name"`
@@ -90,6 +213,7 @@ func checkUpdate(ctx context.Context, client *http.Client, name string) (updateA
 	for _, asset := range release.Assets {
 		if asset.Name == name && asset.URL == releaseRepo+"/releases/download/"+release.Tag+"/"+name &&
 			asset.Size > 0 && asset.Size <= maxUpdateSize && strings.HasPrefix(asset.Digest, "sha256:") {
+			asset.Tag = release.Tag
 			return asset, nil
 		}
 	}
