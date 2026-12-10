@@ -1,1 +1,5 @@
 Rasterized emoji glyphs from Noto Color Emoji (https://github.com/googlefonts/noto-emoji). Copyright Google Inc. and contributors. Raster artwork redistributed under Apache License 2.0; no font file is included.
+
+Glyph source: Noto Color Emoji v2026-09-24-unicode18_0.
+Sequences: Unicode Emoji 18.0 emoji-test.txt (https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt).
+Unicode data license: https://www.unicode.org/license.txt.
