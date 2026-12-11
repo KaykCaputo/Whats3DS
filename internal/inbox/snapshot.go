@@ -11,6 +11,8 @@ import (
 const ViewRows = 3
 const ViewMessages = 6
 const ViewMediaSlots = 3
+const ViewStickerSlots = 6
+const ViewPreviewSlots = ViewMediaSlots + ViewStickerSlots
 const ViewText = 120
 const ViewBodyRunes = 128
 const ViewBodyBytes = ViewBodyRunes*4 + 1
@@ -18,9 +20,9 @@ const ViewSender = 65
 const AvatarStride = 1 + AvatarSide*AvatarSide*3
 const ViewAvatarSize = ViewRows * AvatarStride
 const MediaStride = 1 + PreviewSide*PreviewSide*4
-const ActiveAvatarOffset = ViewAvatarSize + ViewMediaSlots*MediaStride
+const ActiveAvatarOffset = ViewAvatarSize + ViewPreviewSlots*MediaStride
 const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+ViewSender+6+1) + 3*121 + 1 + 24 + 48 + 1 + 5
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+ViewSender+6+1) + 3*121 + 1 + 24 + 48 + 1 + 10
 
 type ViewChat struct {
 	Name, Preview, Stamp string
@@ -33,6 +35,7 @@ type ViewMessage struct {
 	Receipt             ReceiptState
 	MediaKind           uint8
 	PreviewSlot         uint8 // one-based, zero when no preview is loaded
+	AudioActive         bool
 }
 type View struct {
 	Chats                 []ViewChat
@@ -50,6 +53,22 @@ type View struct {
 	TextEarlier           bool
 	TextLater             bool
 	TextFromEnd           bool
+	Attachment            uint8
+	StickerCount          uint8
+	StickerFocus          uint8
+	StickerPreviousPage   bool
+	StickerSection        uint8
+	StickerUnavailable    uint8
+	StickerNextPage       bool
+	AudioAvailable        bool
+	AudioPlaying          bool
+	AudioLoading          bool
+	AudioModifier         bool
+	AudioProgress         uint8
+	CameraPhoto           bool
+	FrontCamera           bool
+	CameraReady           bool
+	CanSavePhoto          bool
 }
 
 func (v View) Encode() []byte {
@@ -108,9 +127,14 @@ func (v View) Encode() []byte {
 		if m.Mine {
 			b[at] = 1 | byte(m.Receipt)<<1
 		}
-		b[at] |= (m.MediaKind & 3) << 3
+		if m.MediaKind <= 3 {
+			b[at] |= m.MediaKind << 3
+		}
 		if m.PreviewSlot <= ViewMediaSlots {
 			b[at] |= m.PreviewSlot << 5
+		}
+		if m.AudioActive {
+			b[at] |= 128
 		}
 		at++
 	}
@@ -144,6 +168,43 @@ func (v View) Encode() []byte {
 	if v.TextFromEnd {
 		b[at] |= 4
 	}
+	if v.StickerPreviousPage {
+		b[at] |= 8
+	}
+	if v.StickerNextPage {
+		b[at] |= 16
+	}
+	b[at] |= (v.StickerSection & 3) << 5
+	b[at+1] = v.Attachment
+	if v.AudioAvailable {
+		b[at+2] |= 1
+	}
+	if v.AudioPlaying {
+		b[at+2] |= 2
+	}
+	if v.AudioLoading {
+		b[at+2] |= 4
+	}
+	if v.AudioModifier {
+		b[at+2] |= 8
+	}
+	if v.CameraPhoto {
+		b[at+2] |= 16
+	}
+	if v.CanSavePhoto {
+		b[at+2] |= 32
+	}
+	if v.FrontCamera {
+		b[at+2] |= 64
+	}
+	if v.CameraReady {
+		b[at+2] |= 128
+	}
+	b[at+3] = v.AudioProgress
+	if v.StickerUnavailable != 0 {
+		b[at+3] = v.StickerUnavailable
+	}
+	b[at+4], b[at+5] = v.StickerCount, v.StickerFocus
 	return b
 }
 
@@ -168,7 +229,7 @@ func PutViewAvatar(packet []byte, row int, rgb []byte) {
 
 // PutViewMedia distinguishes current RGBA previews from cached RGB thumbnails.
 func PutViewMedia(packet []byte, row int, preview []byte) {
-	if len(packet) != ViewPhotoSize || row < 0 || row >= ViewMediaSlots {
+	if len(packet) != ViewPhotoSize || row < 0 || row >= ViewPreviewSlots {
 		return
 	}
 	at := ViewAvatarSize + row*MediaStride

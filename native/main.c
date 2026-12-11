@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "link/bridge.h"
 #include "link/view.h"
 #include "link/texture.h"
 #include "link/emoji.h"
@@ -23,6 +24,7 @@ typedef struct {
     bool mine;
     char stamp[6];
     uint8_t receipt, media_kind, preview_slot;
+    bool audio_active;
 } Message;
 
 typedef struct {
@@ -38,9 +40,9 @@ static LinkView live;
 static uint8_t live_avatars[(VIEW_ROWS+1)*VIEW_AVATAR_STRIDE];
 static C3D_Tex avatar_tex[VIEW_ROWS+1];
 static bool avatar_ready[VIEW_ROWS+1];
-static C3D_Tex media_tex[VIEW_MEDIA_SLOTS];
-static bool media_ready[VIEW_MEDIA_SLOTS];
-static uint8_t live_media[VIEW_MEDIA_SLOTS*VIEW_MEDIA_STRIDE];
+static C3D_Tex media_tex[VIEW_PREVIEW_SLOTS];
+static bool media_ready[VIEW_PREVIEW_SLOTS];
+static uint8_t live_media[VIEW_PREVIEW_SLOTS*VIEW_MEDIA_STRIDE];
 static const Tex3DS_SubTexture avatar_sub={.width=40,.height=40,.left=0,.top=1,.right=40.0f/64,.bottom=1-40.0f/64};
 static const Tex3DS_SubTexture media_sub={
     .width=VIEW_MEDIA_SIDE, .height=VIEW_MEDIA_SIDE, .left=0, .top=1,
@@ -60,6 +62,8 @@ static Tex3DS_SubTexture viewer_sub;
 static uint16_t *viewer_pixels;
 static uint32_t viewer_width, viewer_height;
 static bool viewer_update, viewer_ready, viewer_failed;
+static const uint16_t *camera_pixels;
+static uint32_t camera_width, camera_height;
 static bool editing, shift, symbols;
 static unsigned text_page;
 static bool text_more;
@@ -97,13 +101,12 @@ static float mixed_text(const char *s,C2D_TextBuf buf,float x,float y,float size
         float start=x;
         while(*s) {
             size_t n;unsigned scalar=utf8_scalar(s,&n);
-            int id=scalar>=0x2600?emoji_index(scalar):-1;
+            int id=emoji_token(s,&n);
             if(id>=0) {
                 if(used){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);used=0;}
                 if(draw)emoji_draw(id,x,y+1,size*1.75f);
                 x+=28*size;
                 s+=n;
-                while(*s){size_t next;unsigned c=utf8_scalar(s,&next);if(c==0xfe0f || (c>=0x1f3fb&&c<=0x1f3ff))s+=next;else break;}
                 continue;
             }
             // Unsupported joiners/variation selectors should not add tofu.
@@ -138,6 +141,12 @@ static void fit_text(char *s, float max_width) {
         if (fits) lo=mid; else hi=mid-1;
     }
     while (lo && ((unsigned char)s[lo]&0xc0)==0x80) --lo;
+    for (size_t start=0;start<lo;) {
+        size_t length;
+        emoji_token(s+start,&length);
+        if (start+length>lo) lo=start;
+        else start+=length;
+    }
     s[lo]=0;
 }
 
@@ -148,8 +157,7 @@ static const char *wrap_line(char *line, const char *s) {
     fit_text(line, 270 / 1.1f);
     size_t n = strlen(line);
     if (!n && available) {
-        n = 1;
-        while (((unsigned char)s[n] & 0xc0) == 0x80) ++n;
+        emoji_token(s, &n);
         memcpy(line, s, n);
         line[n]=0;
     }
@@ -207,6 +215,17 @@ static void draw_tick(float x, float y, u32 color) {
 static void top_screen(void) {
     visible_media=0;
     unsigned media_count=0;
+    if (live.attachment==ATTACH_CAMERA || live.attachment==ATTACH_FILES ||
+        live.attachment==ATTACH_PREVIEW) {
+        if(viewer_ready) {
+            C2D_Image image={&viewer_texture,&viewer_sub};
+            float sx=400.0f/viewer_sub.width, sy=240.0f/viewer_sub.height;
+            float scale=sx<sy?sx:sy;
+            C2D_DrawImageAt(image,(400-viewer_sub.width*scale)/2,
+                           (240-viewer_sub.height*scale)/2,0,NULL,scale,scale);
+        } else label(18,104,live.status,ink,.58f);
+        return;
+    }
     if (live.active_group & 4) {
         if (viewer_ready) {
             C2D_Image image={&viewer_texture,&viewer_sub};
@@ -231,7 +250,7 @@ static void top_screen(void) {
         box(0,0,400,34,surface);
         label(12,4,"Whats3DS",accent,.8f);
         char state[121];
-        snprintf(state, sizeof state, "%s", live_busy ? "Loading chats..." : live.status);
+        snprintf(state, sizeof state, "%s", live_busy ? "Loading chats..." : live.attachment ? "" : live.status);
         fit_text(state, 376 / 1.16f);
         label(12,100,state,muted,.58f);
         status_bar("", muted);
@@ -251,8 +270,9 @@ static void top_screen(void) {
         char lines[10][VIEW_BODY_BYTES];
         int count = 0;
         const char *start = m->text;
-        bool has_media = m->media_kind != 0;
+        bool has_media = m->media_kind == 1 || m->media_kind == 2;
         bool sticker = m->media_kind == 2;
+        bool voice_message = m->media_kind == 3;
         int slot = (int)m->preview_slot - 1;
         bool has_preview = slot >= 0 && slot < VIEW_MEDIA_SLOTS && media_ready[slot] &&
                            live_media[slot*VIEW_MEDIA_STRIDE];
@@ -261,10 +281,12 @@ static void top_screen(void) {
             while (*start == ' ') ++start;
         } else if (has_media && sticker) {
             start = "";
+        } else if (voice_message) {
+            start = "";
         }
         const bool show_sender = (live.active_group & 1) && !m->mine && m->sender[0];
         const int media_side = sticker ? 54 : 68;
-        const int max_lines = has_media ? 3 : (show_sender ? 8 : 9);
+        const int max_lines = voice_message ? 0 : has_media ? 3 : (show_sender ? 8 : 9);
         if (anchor && text_page == UINT32_MAX) {
             unsigned total = 0;
             for (const char *rest = start; *rest; ++total)
@@ -296,10 +318,12 @@ static void top_screen(void) {
         if (bubble < 72)
             bubble = 72;
         int h = count * 17 + 17 + (show_sender ? 15 : 0);
+        if(voice_message && h<53)h=53;
         if (has_media) {
             if (bubble < media_side + 16) bubble = media_side + 16;
             h += media_side + 6;
         }
+        if(voice_message && bubble<210)bubble=210;
         if (bottom - h < 38)
             break;
         int x = m->mine ? 390 - bubble : 10;
@@ -314,6 +338,7 @@ static void top_screen(void) {
         }
         label(stamp_x, bottom - 14, m->stamp,
               m->mine ? C2D_Color32(195,212,209,255) : muted, .43f);
+        if (m->media_kind == 3) visible_media |= 1u << i;
         int text_y=bottom-h+2;
         if (show_sender) {
             label(x + 10, text_y, sender, accent, .48f);
@@ -336,11 +361,32 @@ static void top_screen(void) {
             }
             text_y += media_side + 6;
         }
+        if(voice_message) {
+            C2D_DrawCircleSolid(x+20,text_y+14,0,10,accent);
+            if (m->audio_active && (live.media_flags & AUDIO_PLAYING)) {
+                box(x+16,text_y+9,3,10,white);
+                box(x+21,text_y+9,3,10,white);
+            } else {
+                C2D_DrawTriangle(x+18,text_y+8,x+18,text_y+20,x+25,text_y+14,white,white,white,0);
+            }
+            label(x+38,text_y+2,m->audio_active && (live.media_flags & AUDIO_LOADING) ? "Loading audio..." : m->text,ink,.50f);
+            C2D_DrawLine(x+40,text_y+28,muted,x+bubble-14,text_y+28,muted,2,0);
+            if (m->audio_active && live.audio_progress) {
+                int end = x + 40 + (bubble - 54) * live.audio_progress / 100;
+                C2D_DrawLine(x+40,text_y+28,accent,end,text_y+28,accent,2,0);
+            }
+        }
         for (int j = 0; j < count; ++j)
             label(x + 10, text_y + 17 * j, lines[j], ink, .55f);
         bottom -= h + 5;
     }
-    const char *status = live.status;
+    const char *status = live.attachment ? "" : live.status;
+    if (live.media_flags & AUDIO_AVAILABLE) {
+        if (!strcmp(status, "Y: Open photo"))
+            status = "Y: Photo  R: Audio";
+        else if (!strcmp(status, "Connected") && !(live.media_flags & AUDIO_MODIFIER))
+            status = "R: Play or pause audio";
+    }
     if (chat->count && (text_page || text_more || (live.text_flags & (TEXT_EARLIER | TEXT_LATER))) &&
         !strcmp(status, "Connected"))
         status = "Up / Down: Scroll message";
@@ -357,13 +403,232 @@ static void button(int x, int y, int w, const char *s, bool primary) {
           primary ? background : ink, .53f);
 }
 
+static unsigned emoji_page, emoji_start;
+
+enum {
+    STICKER_COLS = 3, STICKER_X = 12, STICKER_Y = 36,
+    STICKER_CELL_W = 92, STICKER_CELL_H = 60,
+    STICKER_STEP_X = 102, STICKER_STEP_Y = 66
+};
+
+static void attachment_screen(void) {
+    if (live.attachment==ATTACH_MENU) {
+        button(10,0,130,"Emojis",true);
+        button(144,0,130,"Stickers",false);
+        C2D_DrawLine(288,14,ink,302,28,ink,2,0);
+        C2D_DrawLine(302,14,ink,288,28,ink,2,0);
+        if (!emoji_ready) {
+            label(12,65,"Emoji catalog unavailable",muted,.52f);
+        } else {
+            for (unsigned n=0;n<40;n++) {
+                unsigned offset=emoji_page*40+n;
+                if(offset>=emoji_count)break;
+                unsigned id=(emoji_start+offset)%emoji_count;
+                emoji_draw(id,18+(n%8)*38,50+(n/8)*27,1.25f);
+            }
+        }
+        if (live.status[0]) label(12,182,live.status,muted,.47f);
+        button(12,194,92,"Previous",false);
+        button(216,194,92,"Next",false);
+        char page[20];
+        snprintf(page,sizeof page,"%u / %u",emoji_page+1,(emoji_count+39)/40);
+        label(126,206,page,muted,.49f);
+        return;
+    }
+    const char *title="";
+    switch(live.attachment) {
+    case ATTACH_FILES: case ATTACH_PREVIEW:
+        title=live.media_flags & CAMERA_PHOTO ? "Review photo" : "Choose a photo"; break;
+    case ATTACH_CAMERA: title="Camera"; break;
+    case ATTACH_STICKERS: title="Stickers"; break;
+    case ATTACH_RECORDING: title="Recording"; break;
+    case ATTACH_VOICE: title="Voice message"; break;
+    case ATTACH_SENDING: title="Sending..."; break;
+    }
+    if (live.attachment != ATTACH_STICKERS) label(12,8,title,ink,.70f);
+    char status[121];
+    snprintf(status,sizeof status,"%s",live.status);
+    fit_text(status,294);
+    if (live.attachment == ATTACH_STICKERS) {
+        const char *sections[] = {"Recent", "Favorites", "SD"};
+        unsigned active = (live.text_flags >> 5) & 3;
+        for (unsigned i = 0; i < 3; ++i)
+            button(8 + i * 103, 0, 98, sections[i], active == (i + 1) % 3);
+        for (unsigned slot = 0; slot < live.sticker_count && slot < VIEW_STICKER_SLOTS; ++slot) {
+            int x = STICKER_X + (slot % STICKER_COLS) * STICKER_STEP_X;
+            int y = STICKER_Y + (slot / STICKER_COLS) * STICKER_STEP_Y;
+            bool focused = slot == live.sticker_focus;
+            if (focused) rounded(x, y, STICKER_CELL_W, STICKER_CELL_H, 8, accent);
+            rounded(x + 2, y + 2, STICKER_CELL_W - 4, STICKER_CELL_H - 4, 6, surface);
+            unsigned texture = VIEW_MEDIA_SLOTS + slot;
+            if (media_ready[texture] && live_media[texture * VIEW_MEDIA_STRIDE]) {
+                const Tex3DS_SubTexture *sub = live_media[texture * VIEW_MEDIA_STRIDE] == 2 ? &media_sub : &avatar_sub;
+                C2D_Image sticker = { &media_tex[texture], sub };
+                C2D_DrawImageAt(sticker, x + 22, y + 6, 0, NULL, 1.f, 1.f);
+            } else if (live.audio_progress & (1u << slot)) {
+                label(x + 9, y + 24, "Unavailable", muted, .45f);
+            } else {
+                label(x + 34, y + 24, "...", muted, .5f);
+            }
+        }
+        if (*status) label(12, 169, status, muted, .48f);
+        button(12, 196, 92, "Back", false);
+        if (live.text_flags & STICKER_PREVIOUS) button(114, 196, 92, "Previous", false);
+        if (live.text_flags & STICKER_NEXT) button(216, 196, 92, "Next", false);
+        return;
+    }
+    if (live.attachment == ATTACH_CAMERA) {
+        bool front = (live.media_flags & CAMERA_FRONT) != 0;
+        bool ready = viewer_ready && (live.media_flags & CAMERA_READY);
+        label(12, 48, front ? "Front" : "Rear", muted, .53f);
+        if (*status) label(12, 78, status, muted, .48f);
+        if (ready || strcmp(status, "Starting camera..."))
+            button(88, 120, 144, ready ? "Switch camera" : "Retry", false);
+        button(12, 188, 136, "Back", false);
+        if (ready) button(172, 188, 136, "Take photo", true);
+        return;
+    }
+    if (live.attachment == ATTACH_SENDING) return;
+    if (live.attachment == ATTACH_PREVIEW && (live.media_flags & CAMERA_PHOTO)) {
+        if (*status) label(12, 56, status, muted, .48f);
+        button(88, 120, 144, "Retake", false);
+        button(12, 188, 136, "Cancel", false);
+        button(172, 188, 136, "Send", true);
+        return;
+    }
+    if (live.attachment == ATTACH_FILES || live.attachment == ATTACH_PREVIEW) {
+        for (int tile = 0; tile < 3; ++tile) {
+            int x = 8 + tile * 102;
+            bool present = media_ready[tile] && live_media[tile * VIEW_MEDIA_STRIDE];
+            rounded(x,42,96,83,tile==1?7:5,tile==1?accent:surface);
+            if (present) {
+                C2D_Image thumbnail = {&media_tex[tile], &media_sub};
+                C2D_DrawImageAt(thumbnail,x+16,51,0,NULL,1.33f,1.33f);
+            }
+        }
+        if (*status) label(12,124,status,muted,.48f);
+        button(8,145,138,"Previous",false);
+        button(182,145,128,"Next",false);
+        button(8,188,138,"Cancel",false);
+        button(182,188,128,"Send",true);
+        return;
+    }
+    if (live.attachment == ATTACH_RECORDING || live.attachment == ATTACH_VOICE) {
+        const bool recording = live.attachment == ATTACH_RECORDING;
+        if (*status) label(12, 64, status, ink, .85f);
+        if (recording) {
+            C2D_DrawCircleSolid(292, 78, 0, 6, C2D_Color32(227, 97, 96, 255));
+        } else {
+            button(88, 112, 144, live.media_flags & AUDIO_PLAYING ? "Pause" : "Play", false);
+            C2D_DrawLine(12, 168, surface, 308, 168, surface, 3, 0);
+            if (live.audio_progress)
+                C2D_DrawLine(12, 168, accent, 12 + 296 * live.audio_progress / 100, 168, accent, 3, 0);
+        }
+        button(12, 188, 136, "Cancel", false);
+        button(172, 188, 136, recording ? "Stop" : "Send", true);
+    } else if (*status) {
+        label(12, 57, status, muted, .48f);
+    }
+
+}
+
+static uint32_t attachment_input(uint32_t keys,int x,int y) {
+    if(live.attachment==ATTACH_SENDING)return 0;
+    bool touch=keys&KEY_TOUCH;
+    if(keys&KEY_B)return ATTACH_ACTION|6;
+    if (live.attachment==ATTACH_MENU) {
+        if(touch&&y<44&&x>=278)return ATTACH_ACTION|6;
+        if(touch&&y<44&&x>=144)return ATTACH_ACTION|10;
+        if((keys&KEY_LEFT) || (touch&&y>=194&&x<110)) {
+            if(emoji_page>0)emoji_page--;
+        } else if((keys&KEY_RIGHT) || (touch&&y>=194&&x>210)) {
+            if((emoji_page+1)*40<emoji_count)emoji_page++;
+        } else if(emoji_ready&&touch&&x>=10&&x<314&&y>=47&&y<182) {
+            unsigned offset=emoji_page*40+((y-47)/27)*8+(x-10)/38;
+            if(offset<emoji_count) {
+                unsigned id=(emoji_start+offset)%emoji_count;
+                const char *glyph=emoji_sequences[id];
+                size_t len=strlen(active_chat.draft), add=strlen(glyph);
+                if(len+add<sizeof composed) {
+                    memcpy(composed,active_chat.draft,len);
+                    memcpy(composed+len,glyph,add+1);
+                    return ATTACH_ACTION|11;
+                }
+            }
+        }
+        return keys?2048:0;
+    }
+    if (live.attachment == ATTACH_STICKERS) {
+        if (touch && y < STICKER_Y && x >= 8 && x < 312)
+            return ATTACH_ACTION | (26 + (x - 8) / 103);
+        if (touch && y >= 196 && x < 104) return ATTACH_ACTION | 6;
+        if ((live.text_flags & STICKER_PREVIOUS) &&
+            ((keys & KEY_L) || (touch && y >= 196 && x >= 114 && x < 206)))
+            return ATTACH_ACTION | 8;
+        if ((live.text_flags & STICKER_NEXT) &&
+            ((keys & KEY_R) || (touch && y >= 196 && x >= 216)))
+            return ATTACH_ACTION | 7;
+        if (keys & KEY_LEFT) return ATTACH_ACTION | 16;
+        if (keys & KEY_RIGHT) return ATTACH_ACTION | 17;
+        if (keys & KEY_UP) return ATTACH_ACTION | 18;
+        if (keys & KEY_DOWN) return ATTACH_ACTION | 19;
+        if ((keys & KEY_A) && live.sticker_count) return ATTACH_ACTION | 5;
+        if (touch && x >= STICKER_X && y >= STICKER_Y) {
+            unsigned dx = x - STICKER_X, dy = y - STICKER_Y;
+            unsigned col = dx / STICKER_STEP_X, row = dy / STICKER_STEP_Y;
+            unsigned slot = row * STICKER_COLS + col;
+            if (col < STICKER_COLS && row < 2 && slot < live.sticker_count &&
+                dx % STICKER_STEP_X < STICKER_CELL_W && dy % STICKER_STEP_Y < STICKER_CELL_H)
+                return ATTACH_ACTION | (20 + slot);
+        }
+        return 0;
+    }
+    if (live.attachment==ATTACH_CAMERA) {
+        if (touch && y>=188 && x<160) return ATTACH_ACTION|6;
+        if (viewer_ready && (live.media_flags & CAMERA_READY) &&
+            ((keys & KEY_A) || (touch && y>=188 && x>=160)))
+            return ATTACH_ACTION|14;
+        if (touch && x>=88 && x<232 && y>=120 && y<164 &&
+            (viewer_ready || strcmp(live.status, "Starting camera..."))) {
+            bool front = (live.media_flags & CAMERA_FRONT) != 0;
+            bool ready = viewer_ready && (live.media_flags & CAMERA_READY);
+            return ATTACH_ACTION | ((front != ready) ? 13 : 12);
+        }
+        return 0;
+    }
+    if (live.attachment==ATTACH_PREVIEW && (live.media_flags & CAMERA_PHOTO)) {
+        if (touch && y>=120 && y<164 && x>=88 && x<232) return ATTACH_ACTION|7;
+        if (touch && y>=188 && x<160) return ATTACH_ACTION|6;
+        if ((keys & KEY_A) || (touch && y>=188 && x>=160)) return ATTACH_ACTION|5;
+        return 0;
+    }
+    if(live.attachment==ATTACH_FILES || live.attachment==ATTACH_PREVIEW) {
+        if((keys&KEY_LEFT)||(touch&&y>=145&&y<188&&x<160))return ATTACH_ACTION|8;
+        if((keys&KEY_RIGHT)||(touch&&y>=145&&y<188&&x>=160))return ATTACH_ACTION|7;
+        if(touch&&y>=42&&y<127) {
+            if(x<106)return ATTACH_ACTION|8;
+            if(x>=212)return ATTACH_ACTION|7;
+        }
+        if(touch&&y>=188&&x<160)return ATTACH_ACTION|6;
+        if((keys&KEY_A)||(touch&&y>=188&&x>=160))return ATTACH_ACTION|5;
+        return 0;
+    }
+    if(touch&&y>=188&&x<160)return ATTACH_ACTION|6;
+    if(live.attachment==ATTACH_VOICE && ((keys&KEY_Y)||(touch&&x>=88&&x<232&&y>=112&&y<156)))return ATTACH_ACTION|9;
+    if(live.attachment!=ATTACH_MENU && ((keys&KEY_A)||(touch&&y>=188&&x>=160)))return ATTACH_ACTION|5;
+    return 0;
+}
+
 static void lower_screen(void) {
+    if(live.attachment){attachment_screen();return;}
     if (live.active_group & 4) {
         label(12, 8, "Photo viewer", ink, .70f);
         if (viewer_ready && live.status[0]) label(12, 40, live.status, muted, .47f);
         rounded(10, 190, 104, 40, 10, tint);
         label(33, 200, "Close", ink, .56f);
-        label(126, 201, "B or Y", muted, .52f);
+        if (live.media_flags & CAN_SAVE_PHOTO) {
+            button(174,190,136,"Save to SD",true);
+        }
         return;
     }
     if (settings_open) {
@@ -395,21 +660,40 @@ static void lower_screen(void) {
         return;
     }
     int bar = editing ? 0 : BAR_Y;
-    rounded(5, bar + 4, editing ? 231 : 263, 40, 17, surface);
+    rounded(5, bar+4, editing?231:260,40,17,surface);
+    if(!editing && live.active_name[0]) {
+        float gy=bar+24;
+        C2D_DrawCircleSolid(21,gy,0,9,muted);
+        C2D_DrawCircleSolid(21,gy,0,7,surface);
+        C2D_DrawCircleSolid(18,gy-2,0,1,ink);
+        C2D_DrawCircleSolid(24,gy-2,0,1,ink);
+        C2D_DrawLine(18,gy+3,ink,24,gy+3,ink,1,0);
+        label(205,bar+12,"SD",muted,.50f);
+        rounded(237,bar+17,19,14,2,muted);
+        box(242,bar+14,8,4,muted);
+        C2D_DrawCircleSolid(247,gy,0,4,surface);
+    }
     const char *shown = active_chat.draft;
     const char *placeholder = "Message";
     if (search_editing) { shown = search_input; placeholder = "Name or phone number"; }
     // Keep the insertion point visible as the line fills.
-    while (width(shown) > (editing ? 222 : 246)) {
+    while (width(shown) > (editing ? 222 : 157)) {
         size_t length;
-        utf8_scalar(shown, &length);
+        emoji_token(shown, &length);
         shown += length;
     }
-    label(12, bar + 13, *shown ? shown : placeholder,
+    label(editing?12:39, bar + 13, *shown ? shown : placeholder,
           *shown ? ink : muted, .5f);
     if (!editing) {
         box(0, 0, 320, 31, surface);
         label(10, 1, "Whats3DS", accent, .8f);
+        if (live.messages) {
+            rounded(122, 3, 58, 25, 11, tint);
+            C2D_DrawLine(130, 15, ink, 141, 15, ink, 1.5f, 0);
+            C2D_DrawLine(130, 15, ink, 135, 10, ink, 1.5f, 0);
+            C2D_DrawLine(130, 15, ink, 135, 20, ink, 1.5f, 0);
+            label(146, 5, "Star", ink, .46f);
+        }
         rounded(190, 3, 89, 25, 11, background);
         label(205, 5, "Search", ink, .50f);
         for (int i = 0; i < 3; ++i)
@@ -428,12 +712,24 @@ static void lower_screen(void) {
                 rounded(x, 36, 69, 23, 11, i == live.filter ? tint : surface);
                 label(x + (69 - (int)width(tabs[i])) / 2, 39, tabs[i], ink, .5f);
             }
+            if (live.media_flags & AUDIO_AVAILABLE) {
+                const char *action = (live.media_flags & AUDIO_LOADING) ? "Loading" :
+                    (live.media_flags & AUDIO_PLAYING) ? "Pause" : "Play";
+                rounded(239,36,73,23,11,tint);
+                label(246,39,action,ink,.46f);
+            }
         }
-        C2D_DrawCircleSolid(292, bar + 24, 0, 18, tint);
-        C2D_DrawTriangle(284, bar + 16, white, 302, bar + 24, white, 284,
-                         bar + 32, white, 0);
-        C2D_DrawTriangle(283, bar + 22, tint, 293, bar + 24, tint, 283,
-                         bar + 26, tint, 0);
+        C2D_DrawCircleSolid(292,bar+24,0,18,tint);
+        if(active_chat.draft[strspn(active_chat.draft," ")]) {
+            C2D_DrawTriangle(284,bar+16,white,302,bar+24,white,284,bar+32,white,0);
+            C2D_DrawTriangle(283,bar+22,tint,293,bar+24,tint,283,bar+26,tint,0);
+        } else {
+            rounded(288,bar+13,8,14,3,white);
+            C2D_DrawLine(285,bar+22,white,285,bar+28,white,1.6f,0);
+            C2D_DrawLine(299,bar+22,white,299,bar+28,white,1.6f,0);
+            C2D_DrawLine(285,bar+28,white,299,bar+28,white,1.6f,0);
+            C2D_DrawLine(292,bar+28,white,292,bar+34,white,1.6f,0);
+        }
         if (!live.count) {
             const char *empty = search_query[0] ? "No matching contacts" :
                 live.filter == 1 ? "No unread chats" :
@@ -552,28 +848,31 @@ static void tap(int x, int y) {
     } else if (x < 211)
         append(' ');
     else if (x < 264) {
-        char *draft = input_text();
-        if (*draft)
-            draft[strlen(draft) - 1] = 0;
+        emoji_backspace(input_text());
     } else {
         if (search_editing) search_submit=true;
         editing = false;
     }
 }
 
-bool link_ui_open(void) {
-    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
-    gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
-    gfxSetDoubleBuffering(GFX_TOP,true);
-    gfxSetDoubleBuffering(GFX_BOTTOM,true);
-    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
-    if (!C2D_Init(1024)) { C3D_Fini(); return false; }
+bool link_ui_prepare(void) {
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
+        link_diagnostic("Graphics: C3D initialization failed; linear free=%zu\n", linearSpaceFree());
+        return false;
+    }
+    if (!C2D_Init(1024)) {
+        link_diagnostic("Graphics: C2D initialization failed; linear free=%zu\n", linearSpaceFree());
+        C3D_Fini();
+        return false;
+    }
     C2D_Prepare();
     live_top=C2D_CreateScreenTarget(GFX_TOP,GFX_LEFT);
     live_bottom=C2D_CreateScreenTarget(GFX_BOTTOM,GFX_LEFT);
     textbuf=C2D_TextBufNew(2048);
     measurebuf=C2D_TextBufNew(256);
     if (!live_top || !live_bottom || !textbuf || !measurebuf) {
+        link_diagnostic("Graphics: allocation failed: targets=%d/%d, text=%d/%d\n",
+                        live_top != NULL, live_bottom != NULL, textbuf != NULL, measurebuf != NULL);
         if (textbuf) C2D_TextBufDelete(textbuf);
         if (measurebuf) C2D_TextBufDelete(measurebuf);
         C2D_Fini(); C3D_Fini(); return false;
@@ -585,6 +884,10 @@ bool link_ui_open(void) {
     text_page=0; text_more=false;
     settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
     search_query[0]=search_input[0]=0; composed[0]=0; live_busy=false; photos_pending=false;
+    return true;
+}
+
+void link_ui_start(void) {
     memset(live_avatars,0,sizeof live_avatars);
     for (int i=0;i<VIEW_ROWS+1;i++) {
         avatar_ready[i]=C3D_TexInit(&avatar_tex[i],64,64,GPU_RGBA8);
@@ -592,11 +895,14 @@ bool link_ui_open(void) {
     }
     emoji_open();
     memset(live_media,0,sizeof live_media);
-    for (int i=0;i<VIEW_MEDIA_SLOTS;i++) {
+    for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) {
         media_ready[i]=C3D_TexInit(&media_tex[i],64,64,GPU_RGBA8);
         if(media_ready[i]) C3D_TexSetFilter(&media_tex[i],GPU_LINEAR,GPU_LINEAR);
     }
-    return true;
+    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+    gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    gfxSetDoubleBuffering(GFX_BOTTOM, true);
 }
 void link_ui_close(void) {
     if (!ui_open) return;
@@ -605,19 +911,30 @@ void link_ui_close(void) {
     if (viewer_ready) { C3D_TexDelete(&viewer_texture); viewer_ready=false; }
     free(viewer_pixels); viewer_pixels=NULL; viewer_update=viewer_failed=false;
     for (int i=0;i<VIEW_ROWS+1;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
-    for (int i=0;i<VIEW_MEDIA_SLOTS;i++) if(media_ready[i]) C3D_TexDelete(&media_tex[i]);
+    for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) if(media_ready[i]) C3D_TexDelete(&media_tex[i]);
     C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
-bool link_ui_scrollable(int y) { return !(live.active_group & 4) && !settings_open && !editing && y>=ROW_Y && y<BAR_Y; }
+bool link_ui_scrollable(int y) { return !live.attachment && !(live.active_group & 4) && !settings_open && !editing && y>=ROW_Y && y<BAR_Y; }
+bool link_ui_audio_shortcut(void) {
+    return !live.attachment && !(live.active_group & 6) && !settings_open && !editing &&
+           (live.media_flags & AUDIO_AVAILABLE);
+}
 uint32_t link_ui_input(uint32_t keys,int x,int y) {
     if (keys & KEY_START) return 32;
+    if (live.attachment) return attachment_input(keys,x,y);
     if (live.active_group & 4) {
         bool close_touch=(keys & KEY_TOUCH) && x>=10 && x<114 && y>=190 && y<230;
+        if ((live.media_flags & CAN_SAVE_PHOTO) && ((keys & KEY_A) ||
+            ((keys & KEY_TOUCH) && x>=174 && y>=190 && y<234))) return 0x4000000;
         return close_touch || (keys & (KEY_Y | KEY_B)) ? 0x80000 : 0;
     }
     if (live.active_group & 2) return (keys & (KEY_Y | KEY_B)) ? 0x80000 : 0;
-    if (!editing && !settings_open && (keys & KEY_Y)) return 0x80000;
+    if ((keys & KEY_R) && link_ui_audio_shortcut()) return 0x2000000;
+    if (!editing && !settings_open && (keys & KEY_Y)) {
+        if (link_ui_audio_shortcut() && !(live.media_flags & AUDIO_MODIFIER)) return 0;
+        return 0x80000;
+    }
     if (!editing && !settings_open && (keys & KEY_SELECT)) return 0x100000;
     if (settings_open) {
         if ((keys & KEY_B) || ((keys & KEY_TOUCH) && y<36 && x<90)) {
@@ -672,19 +989,37 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         open_keyboard();
         return 512;
     }
+    if ((keys & KEY_TOUCH) && y < 31 && x >= 122 && x < 180 && live.messages)
+        return 0x8000000;
     if ((keys & KEY_TOUCH) && search_query[0] && y>=36 && y<59 && x>=246) {
         search_query[0]=composed[0]=0;
         return 0x4000;
     }
-    if (live.active_name[0] && ((keys & KEY_A) || ((keys & KEY_TOUCH) && y>=195))) {
-        if ((keys & KEY_TOUCH) && x>=273 && active_chat.draft[strspn(active_chat.draft," ")]) {
-            memcpy(composed,active_chat.draft,sizeof composed); return 16;
+    if (live.active_name[0] && (keys & KEY_TOUCH) && y>=195) {
+        if (x<37) {
+            size_t length=0;
+            const int smiles=emoji_match("\xf0\x9f\x98\x80",&length);
+            emoji_start=smiles<0?0:(unsigned)smiles;
+            emoji_page=0;
+            return ATTACH_ACTION|1;
         }
+        if (x>=233 && x<268) return ATTACH_ACTION|3;
+        if (x>=200 && x<233) return ATTACH_ACTION|2;
+        if (x>=272) {
+            if (!active_chat.draft[strspn(active_chat.draft," ")]) return ATTACH_ACTION|4;
+            memcpy(composed,active_chat.draft,sizeof composed);
+            return 16;
+        }
+    }
+    if (live.active_name[0] && ((keys & KEY_A) || ((keys & KEY_TOUCH) && y>=195))) {
         open_keyboard(); return 512;
     }
     if (keys & KEY_TOUCH) {
         if (y>=65 && y<194) return 0x10000 | ((y-65)/43);
-        if (!search_query[0] && y>=36 && y<59 && x>=7 && x<235) return 0x20000 | ((x-7)/76);
+        if (!search_query[0] && y>=36 && y<59) {
+            if (x>=239 && (live.media_flags & AUDIO_AVAILABLE)) return 0x2000000;
+            if (x>=7 && x<235) return 0x20000 | ((x-7)/76);
+        }
     }
     if (live.messages && (keys & KEY_UP)) {
         if (text_page && text_page != UINT32_MAX) {
@@ -701,7 +1036,7 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         if (live.text_flags & TEXT_LATER) return 0x800000;
     }
     return ((keys&KEY_UP)?1:0)|((keys&KEY_DOWN)?2:0)|((keys&KEY_LEFT)?4:0)|
-           ((keys&KEY_RIGHT)?8:0)|((keys&KEY_L)?64:0)|((keys&KEY_R)?128:0)|((keys&KEY_X)?256:0);
+           ((keys&KEY_RIGHT)?8:0)|((keys&KEY_X)?256:0);
 }
 size_t link_ui_draft(char *out,size_t size) {
     size_t n=strlen(composed);
@@ -740,6 +1075,7 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
             chat->history[i].receipt=(live.history[i].mine >> 1) & 3;
             chat->history[i].media_kind=(live.history[i].mine >> 3) & 3;
             chat->history[i].preview_slot=(live.history[i].mine >> 5) & 3;
+            chat->history[i].audio_active=(live.history[i].mine & 128) != 0;
         }
     }
     if (photo) memcpy(pending_photos,photo,sizeof pending_photos);
@@ -762,7 +1098,7 @@ static void link_ui_upload(void) {
         }
         memcpy(old,next,VIEW_AVATAR_STRIDE);
     }
-    for (int i=0;i<VIEW_MEDIA_SLOTS;i++) {
+    for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) {
         uint8_t *old=live_media+i*VIEW_MEDIA_STRIDE;
         const uint8_t *next=photo+VIEW_AVATAR_SIZE+i*VIEW_MEDIA_STRIDE;
         if (!memcmp(old,next,VIEW_MEDIA_STRIDE)) continue;
@@ -792,54 +1128,80 @@ static uint32_t texture_side(uint32_t size) {
     return side;
 }
 
-static void upload_viewer(void) {
-    if (!viewer_update) return;
-    viewer_update=false;
-    if (viewer_ready) {
-        C3D_TexDelete(&viewer_texture);
-        viewer_ready=false;
+void link_ui_set_camera_frame(const uint16_t *pixels, uint32_t width, uint32_t height) {
+    camera_pixels = pixels;
+    camera_width = width;
+    camera_height = height;
+}
+
+static void upload_viewer_image(const uint16_t *pixels, uint32_t source_width, uint32_t source_height) {
+    uint32_t width = source_width, height = source_height;
+    viewer_failed = false;
+    if (!pixels) {
+        if (viewer_ready) C3D_TexDelete(&viewer_texture);
+        viewer_ready = false;
+        return;
     }
-    viewer_failed=false;
-    if (!viewer_pixels) return;
-    uint32_t width = viewer_width, height = viewer_height;
     uint32_t tw, th;
     for (;;) {
         tw = texture_side(width);
         th = texture_side(height);
+        if (viewer_ready && viewer_texture.width == tw && viewer_texture.height == th) break;
+        if (viewer_ready) C3D_TexDelete(&viewer_texture);
         viewer_ready = C3D_TexInit(&viewer_texture, tw, th, GPU_RGB565);
         if (viewer_ready || (width <= 48 && height <= 48)) break;
         width = width > 1 ? width / 2 : 1;
         height = height > 1 ? height / 2 : 1;
     }
     viewer_failed = !viewer_ready;
-    if (viewer_ready) {
-        uint16_t *dst = viewer_texture.data;
-        memset(dst, 0, (size_t)tw * th * sizeof *dst);
+    if (!viewer_ready) return;
+    uint16_t *dst = viewer_texture.data;
+    if (width == source_width && height == source_height) {
         for (uint32_t y = 0; y < height; ++y) {
-            for (uint32_t x = 0; x < width; ++x) {
-                uint32_t sy = y * viewer_height / height;
-                uint32_t sx = x * viewer_width / width;
-                dst[tiled_offset(x, y, tw) / 4] = viewer_pixels[sy * viewer_width + sx];
-            }
+            const uint16_t *row = pixels + y * width;
+            for (uint32_t x = 0; x < width; ++x)
+                dst[tiled_offset(x, y, tw) / 4] = row[x];
         }
-        viewer_sub = (Tex3DS_SubTexture){
-            .width = width, .height = height, .left = 0, .top = 1,
-            .right = (float)width / tw, .bottom = 1 - (float)height / th
-        };
-        C3D_TexSetFilter(&viewer_texture,GPU_LINEAR,GPU_LINEAR);
-        C3D_TexFlush(&viewer_texture);
+    } else {
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint16_t *row = pixels + (y * source_height / height) * source_width;
+            for (uint32_t x = 0; x < width; ++x)
+                dst[tiled_offset(x, y, tw) / 4] = row[x * source_width / width];
+        }
     }
-    free(viewer_pixels);
-    viewer_pixels=NULL;
+    viewer_sub = (Tex3DS_SubTexture){
+        .width = width, .height = height, .left = 0, .top = 1,
+        .right = (float)width / tw, .bottom = 1 - (float)height / th
+    };
+    C3D_TexSetFilter(&viewer_texture, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexFlush(&viewer_texture);
+}
+
+static void upload_viewer(void) {
+    if (camera_pixels && live.attachment == ATTACH_CAMERA) {
+        upload_viewer_image(camera_pixels, camera_width, camera_height);
+        // A camera frame supersedes a queued clear when both arrive together.
+        free(viewer_pixels);
+        viewer_pixels = NULL;
+        viewer_update = false;
+    } else if (viewer_update) {
+        upload_viewer_image(viewer_pixels, viewer_width, viewer_height);
+        free(viewer_pixels);
+        viewer_pixels = NULL;
+        viewer_update = false;
+    }
+    camera_pixels = NULL;
 }
 uint32_t link_ui_visible_media(void) { return visible_media; }
 bool link_ui_redraw(void) {
     if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return false;
+    emoji_begin_frame();
     link_ui_upload();
     upload_viewer();
     C2D_TextBufClear(textbuf);
     C2D_TargetClear(live_top,background); C2D_SceneBegin(live_top); top_screen();
     C2D_TargetClear(live_bottom,background); C2D_SceneBegin(live_bottom); lower_screen();
+    emoji_end_frame();
     C3D_FrameEnd(0);
     return true;
 }
