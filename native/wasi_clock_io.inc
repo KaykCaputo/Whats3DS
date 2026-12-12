@@ -117,15 +117,21 @@ U32 WASI(8_fdX5Fwrite)(wasmModuleInstance *i, U32 fd, U32 vec, U32 count, U32 re
             return WASI_ERRNO_FAULT;
 #ifdef LINK_SESSION
         if (fd == 2) link_record_stderr(mem->data + offset, size);
-        if (graphics_active) { if (fd==1) diagnostic_write(mem->data+offset,size); written+=size; continue; }
-#endif
+        else diagnostic_write(mem->data + offset, size);
+        written += size;
+#else
         size_t done = fwrite(mem->data + offset, 1, size, stream);
         written += done;
         if (done != size)
             break;
+#endif
     }
     i32_store(mem, result, written);
+#ifdef LINK_SESSION
+    return 0;
+#else
     return fflush(stream) || ferror(stream) ? WASI_ERRNO_IO : 0;
+#endif
 }
 
 U32 WASI(7_fdX5Fread)(wasmModuleInstance *i, U32 fd, U32 vec, U32 count, U32 result) {

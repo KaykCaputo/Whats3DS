@@ -19,6 +19,8 @@ import (
 
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
+	waSocket "go.mau.fi/whatsmeow/socket"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 
@@ -46,6 +48,9 @@ func display(b *byte, side uint32)
 
 //go:wasmimport ctr status
 func displayStatus(b *byte, n uint32)
+
+//go:wasmimport ctr resetnetwork
+func resetNetwork() int32
 
 func sessionStatus(message string) {
 	displayStatus(unsafe.StringData(message), uint32(len(message)))
@@ -159,22 +164,129 @@ func (s *socket) Write(b []byte) (int, error) {
 }
 
 //go:wasmimport ctr membudget
-func membudget() uint32
+func nativeMemoryBudget() uint32
+
+func guestMemoryReservation() (initial, reserved uint32) {
+	pages := nativeMemoryBudget()
+	return pages >> 16, pages & 0xffff
+}
+
+func guestMemoryTarget(initial, reserved uint32) (limit int64, gc int) {
+	limit, gc = 10<<20, 30
+	switch {
+	case reserved >= 640:
+		limit, gc = 16<<20, 55
+	case reserved >= 576:
+		limit, gc = 15<<20, 45
+	case reserved < 384:
+		gc = 20
+	}
+	// The static guest image already occupies the initial pages. Leave room
+	// for two 512 KiB Go spans so small allocations don't hit the hard ceiling.
+	if reserved > initial {
+		capacity := int64(reserved-initial) << 16
+		limit = min(limit, max(1<<20, capacity-(2<<20)))
+	}
+	return limit, gc
+}
+
+// Retry incomplete snapshots in the background. A manual refresh checks for
+// changes from the saved version once each collection has been imported.
+func syncChatSettings(ctx context.Context, client *whatsmeow.Client, storage inbox.Store, manual bool) error {
+	pins, pinErr := storage.PinsSynced(ctx)
+	stickers, stickerErr := storage.StickersSynced(ctx)
+	contacts, contactErr := storage.ContactsSynced(ctx)
+	result := errors.Join(pinErr, stickerErr, contactErr)
+	if result != nil {
+		return result
+	}
+	if manual || !pins || !stickers {
+		err := syncAppState(ctx, client, appstate.WAPatchRegularLow, !pins || !stickers)
+		if err == nil {
+			err = errors.Join(storage.MarkPinsSynced(ctx), storage.MarkStickersSynced(ctx))
+			if err == nil {
+				var favorites, recent int
+				_ = storage.DB.QueryRowContext(ctx, `SELECT count(*) FROM ui_favorite_stickers WHERE account=? AND descriptor IS NOT NULL`, storage.Account).Scan(&favorites)
+				_ = storage.DB.QueryRowContext(ctx, `SELECT count(*) FROM ui_recent_stickers WHERE account=?`, storage.Account).Scan(&recent)
+				fmt.Printf("Sticker catalog synced: favorites=%d recent=%d\n", favorites, recent)
+			}
+		}
+		result = errors.Join(result, err)
+	}
+	if manual || !contacts {
+		err := syncAppState(ctx, client, appstate.WAPatchCriticalUnblockLow, !contacts)
+		if err == nil {
+			err = storage.MarkContactsSynced(ctx)
+		}
+		result = errors.Join(result, err)
+	}
+	return result
+}
+
+func syncDeletedChats(ctx context.Context, client *whatsmeow.Client, storage inbox.Store) error {
+	synced, err := storage.DeletionsSynced(ctx)
+	if err != nil {
+		return err
+	}
+	if err := syncAppState(ctx, client, appstate.WAPatchRegularHigh, !synced); err != nil {
+		return err
+	}
+	return storage.MarkDeletionsSynced(ctx)
+}
+
+func syncAppState(ctx context.Context, client *whatsmeow.Client, name appstate.WAPatchName, full bool) error {
+	work, stop := context.WithTimeout(ctx, 150*time.Second)
+	defer stop()
+	fmt.Printf("Syncing %s (snapshot=%t)\n", name, full)
+	if err := client.FetchAppState(work, name, full, false); err != nil {
+		return fmt.Errorf("%s sync: %w", name, err)
+	}
+	fmt.Printf("Synced %s\n", name)
+	return nil
+}
 
 func run() error {
-	// The guest's soft GC target excludes the static WASM image. Only raise
-	// it when the host actually obtained the larger reservation.
-	limit, gc := int64(10<<20), 30
-	switch pages := membudget(); {
-	case pages >= 640:
-		limit, gc = 16<<20, 55
-	case pages >= 576:
-		limit, gc = 15<<20, 45
-	}
+	initial, reserved := guestMemoryReservation()
+	limit, gc := guestMemoryTarget(initial, reserved)
 	debug.SetMemoryLimit(limit)
 	debug.SetGCPercent(gc)
+	fmt.Printf("Go memory target=%d bytes (initial=%d reserved=%d pages)\n", limit, initial, reserved)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	transport := &http.Transport{
+		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("plain HTTP disabled")
+		},
+		DialTLSContext: dialConsoleTLS,
+	}
+	defer transport.CloseIdleConnections()
+	httpClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) == 0 || len(via) >= 5 || req.URL.Scheme != "https" || !(allowedHost(req.URL.Hostname()) || (updateHost(via[0].URL.Hostname()) && updateHost(req.URL.Hostname()))) {
+			return errors.New("unsafe redirect")
+		}
+		return nil
+	}}
+	updateFilename := updatePackageName()
+	update, installing := startupUpdate(ctx, httpClient, updateFilename)
+	transport.CloseIdleConnections()
+	if installing {
+		return nil
+	}
+	if updateFilename != "" {
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			state := resetNetwork()
+			if state > 0 {
+				break
+			}
+			if state < 0 || time.Now().After(deadline) {
+				return errors.New("could not restart Wi-Fi after checking for updates")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	sessionStatus("Opening local session database...")
 	db, err := sql.Open("ctr-sqlite", "")
 	if err != nil {
@@ -195,56 +307,13 @@ func run() error {
 	// Keep the first download useful on the original console’s memory budget.
 	history := store.DeviceProps.HistorySyncConfig
 	history.InlineInitialPayloadInE2EeMsg = new(false)
-	history.RecentSyncDaysLimit = new(uint32(30))
-	history.FullSyncDaysLimit = new(uint32(30))
+	history.RecentSyncDaysLimit = new(uint32(inbox.HistoryRetentionDays))
+	history.FullSyncDaysLimit = new(uint32(inbox.HistoryRetentionDays))
 	history.FullSyncSizeMbLimit = new(uint32(3))
 	history.InitialSyncMaxMessagesPerChat = new(uint32(24))
-	history.ThumbnailSyncDaysLimit = new(uint32(30))
+	history.ThumbnailSyncDaysLimit = new(uint32(inbox.HistoryRetentionDays))
 	history.OnDemandReady = new(true)
 	history.SupportInlineContacts = new(true)
-	transport := &http.Transport{DisableKeepAlives: true, TLSHandshakeTimeout: 20 * time.Second, ResponseHeaderTimeout: 30 * time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("plain HTTP disabled") }, DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil || port != "443" || !(allowedHost(host) || updateHost(host)) {
-			return nil, errors.New("unexpected WhatsApp host")
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		fd := dial(unsafe.StringData(host), uint32(len(host)))
-		if fd < 0 {
-			return nil, errors.New("TLS connection failed")
-		}
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			if err := ctx.Err(); err != nil {
-				hangup(fd)
-				return nil, err
-			}
-			if time.Now().After(deadline) {
-				hangup(fd)
-				return nil, os.ErrDeadlineExceeded
-			}
-			state := dialpoll(fd)
-			if state < 0 {
-				hangup(fd)
-				if state == -60 { // CURLE_PEER_FAILED_VERIFICATION
-					return nil, errors.New("WhatsApp certificate could not be verified; check the console date and time")
-				}
-				return nil, errors.New("TLS connection failed")
-			}
-			if state == 1 {
-				return &socket{fd: fd, host: addr}, nil
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}}
-	defer transport.CloseIdleConnections()
-	httpClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) == 0 || len(via) >= 5 || req.URL.Scheme != "https" || !(allowedHost(req.URL.Hostname()) || (updateHost(via[0].URL.Hostname()) && updateHost(req.URL.Hostname()))) {
-			return errors.New("unsafe redirect")
-		}
-		return nil
-	}}
 	// Allow two missed heartbeat intervals before treating the socket as stale.
 	whatsmeow.KeepAliveMaxFailTime = 75 * time.Second
 	client := whatsapp.NewClient(device, httpClient)
@@ -295,13 +364,32 @@ func run() error {
 		return nil
 	})
 	if err != nil {
-		return err
+		if device.ID == nil || !retryableTLS(err) {
+			return err
+		}
+		fmt.Printf("Opening saved inbox after connection failure: %v\n", err)
+		client.InitialAutoReconnect = true
+		client.AutoReconnectHook = func(err error) bool {
+			fmt.Printf("Reconnect failed: %v\n", err)
+			var failure connectError
+			if errors.As(err, &failure) && !retryableTLS(err) {
+				report(failure)
+				return false
+			}
+			return true
+		}
+		go func() {
+			if err := client.ConnectContext(ctx); err != nil && ctx.Err() == nil {
+				report(fmt.Errorf("reconnect: %w", err))
+			}
+		}()
 	}
 	if device.ID == nil {
 		return errors.New("missing authenticated identity")
 	}
 	storage.Account = device.ID.String()
-	return workspace(ctx, client, httpClient, storage, once, feed, reports)
+	sessionStatus("Opening conversations...")
+	return workspace(ctx, client, httpClient, storage, once, feed, reports, updateFilename, update)
 }
 func allowedHost(host string) bool {
 	host = strings.ToLower(host)
@@ -327,7 +415,17 @@ func relink()
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "Session failed:", err)
+		var httpErr waSocket.ErrWithStatusCode
+		var tlsErr connectError
+		switch {
+		case errors.As(err, &httpErr):
+			fmt.Fprintf(os.Stderr, "WhatsApp connection rejected (HTTP %d).\n", httpErr.StatusCode)
+		case errors.As(err, &tlsErr):
+			fmt.Fprintln(os.Stderr, tlsErr)
+		default:
+			fmt.Fprintln(os.Stderr, "Session failed:", err)
+		}
+		fmt.Println("Session detail:", err)
 		os.Exit(1)
 	}
 	fmt.Println("Session closed.")

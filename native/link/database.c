@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The 3DS application is the sole owner of this database and uses one Go SQL
@@ -36,6 +37,28 @@ static void discard_inbox_writes(void *ctx) {
 
 static sqlite3_stmt *statements[16];
 
+bool link_reserve_sqlite(void) {
+    static void *heap;
+    const int capacity = 2 << 20;
+    if (heap)
+        return true;
+    void *arena = malloc(capacity);
+    if (!arena)
+        return false;
+    // Sorters spill to the SD before filling the reserved heap with runs.
+    int rc = sqlite3_config(SQLITE_CONFIG_PMASZ, 8u);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_config(SQLITE_CONFIG_HEAP, arena, capacity, 32);
+    if (rc != SQLITE_OK) {
+        link_diagnostic("SQLite heap configuration failed: code=%d\n", rc);
+        free(arena);
+        return false;
+    }
+    heap = arena;
+    link_diagnostic("SQLite reserved=%d bytes\n", capacity);
+    return true;
+}
+
 static void log_storage_error(const char *operation, int rc) {
     switch (rc & 0xff) {
     case SQLITE_NOMEM:
@@ -48,6 +71,12 @@ static void log_storage_error(const char *operation, int rc) {
         link_diagnostic("SQLite %s: code=%d (%s), OS error=0x%08x\n",
                         operation, rc, sqlite3_errstr(rc),
                         db ? (unsigned)sqlite3_system_errno(db) : 0);
+        if ((rc & 0xff) == SQLITE_NOMEM) {
+            sqlite3_int64 used, peak;
+            sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &used, &peak, 0);
+            link_diagnostic("SQLite heap: used=%lld peak=%lld bytes\n", used, peak);
+            if (db) sqlite3_db_release_memory(db);
+        }
         break;
     }
 }
@@ -74,7 +103,8 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
         return SQLITE_BUSY;
     if (!session_directory("sdmc:/3ds") ||
         !session_directory("sdmc:/3ds/whats3ds") ||
-        !session_directory("sdmc:/3ds/whats3ds/session"))
+        !session_directory("sdmc:/3ds/whats3ds/session") ||
+        setenv("SQLITE_TMPDIR", "/3ds/whats3ds/session", 1) != 0)
         return SQLITE_CANTOPEN;
     int rc = link_sqlite_platform_init();
     if (rc != SQLITE_OK) {
@@ -101,7 +131,7 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
     if (rc == SQLITE_OK)
         rc = sqlite3_exec(db,
                           "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-                          "PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-512;",
+                          "PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-256;",
                           NULL, NULL, NULL);
     if (rc == SQLITE_OK) {
         inbox_dirty = false;
