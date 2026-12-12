@@ -1,0 +1,17 @@
+--- a/logger/Logger.go
++++ b/logger/Logger.go
+@@ -58,7 +58,13 @@
+ 
+ // Debug prints debug level logs.
+ func Debug(msg ...interface{}) {
+-	ensureLogger()
++	// The default logger discards debug output. Skip formatting payloads.
++	if Logger == nil {
++		return
++	}
++	if _, disabled := Logger.(*defaultLogger); disabled {
++		return
++	}
+ 	Logger.Debug(getCaller(), toString(msg...))
+ }
+ 

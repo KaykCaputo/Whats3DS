@@ -1,11 +1,11 @@
 --- a/socket/framesocket.go
 +++ b/socket/framesocket.go
-@@ -12,0 +13 @@
+@@ -12,0 +13,1 @@
 +	"io"
-@@ -112 +113 @@
+@@ -112,1 +113,1 @@
 -	conn.SetReadLimit(FrameMaxSize)
 +	conn.SetReadLimit(consoleFrameLimit + FrameLengthSize)
-@@ -168 +169,4 @@
+@@ -168,1 +169,4 @@
 -func (fs *FrameSocket) processData(msg []byte) {
 +// Bound both WebSocket messages and individual WhatsApp frames for the 3DS.
 +const consoleFrameLimit = 2 << 20
@@ -15,17 +15,17 @@
 +				if length > consoleFrameLimit {
 +					return fmt.Errorf("%w (received %d bytes, console limit %d)", ErrFrameTooLarge, length, consoleFrameLimit)
 +				}
-@@ -182 +189 @@
+@@ -182,1 +189,1 @@
 -					fs.incoming = msg[:length]
 +					fs.incoming = append([]byte{}, msg[:length]...)
-@@ -192 +199 @@
+@@ -192,1 +199,1 @@
 -				fs.partialHeader = msg
 +				fs.partialHeader = append([]byte{}, msg...)
-@@ -206,0 +214 @@
+@@ -206,0 +214,1 @@
 +	return nil
-@@ -214,0 +223 @@
+@@ -214,0 +223,1 @@
 +	buf := make([]byte, 16<<10)
-@@ -216 +225 @@
+@@ -216,1 +225,1 @@
 -		msgType, data, err := conn.Read(ctx)
 +		msgType, reader, err := conn.Reader(ctx)
 @@ -227,3 +236,17 @@
@@ -303,13 +303,15 @@
  	Store   *store.Device
  	Log     waLog.Logger
  	recvLog waLog.Logger
-@@ -110,6 +112,10 @@
+@@ -110,6 +112,12 @@
  
  	historySyncNotifications        chan *waE2E.HistorySyncNotification
  	historySyncHandlerStarted       atomic.Bool
 +	ConsoleAcquireSyncBudget        func(context.Context) (release func(), err error)
++	ConsoleHistoryFile              func(context.Context) (File, func(), error)
 +	ConsoleHistoryStarted           func()
 +	ConsoleHistoryBatch             func(context.Context)
++	ConsoleAppStateCheckpoint       func()
 +	ConsoleHistoryFinished          func(*waE2E.HistorySyncNotification, error)
  	ManualHistorySyncDownload       bool
  	DisableManualHistorySyncReceipt bool
@@ -577,7 +579,7 @@
 +}
 --- /dev/null
 +++ b/console_history.go
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,273 @@
 +package whatsmeow
 +
 +import (
@@ -601,13 +603,30 @@
 +
 +const consoleHistoryBatchBytes = 96 << 10
 +const consoleHistoryBatchItems = 16
++const consoleHistoryMessageBatch = 4
 +
 +func (cli *Client) importConsoleHistory(ctx context.Context, notif *waE2E.HistorySyncNotification) error {
-+	packed, err := cli.downloadConsoleHistoryCompressed(ctx, notif, 3<<20)
-+	if err != nil {
-+		return err
++	const compressedLimit = 3 << 20
++	var source io.ReaderAt
++	var size int64
++	if cli.ConsoleHistoryFile != nil && notif.InitialHistBootstrapInlinePayload == nil {
++		if notif.GetFileLength() > compressedLimit {
++			return fmt.Errorf("history sync exceeds console download limit")
++		}
++		file, cleanup, err := cli.ConsoleHistoryFile(ctx)
++		if err != nil { return err }
++		defer cleanup()
++		if err = cli.DownloadToFile(ctx, notif, file); err != nil { return err }
++		size, err = file.Seek(0, io.SeekEnd)
++		if err != nil { return err }
++		if size > compressedLimit { return fmt.Errorf("history sync exceeds console download limit") }
++		source = file
++	} else {
++		packed, err := cli.downloadConsoleHistoryCompressed(ctx, notif, compressedLimit)
++		if err != nil { return err }
++		source, size = bytes.NewReader(packed), int64(len(packed))
 +	}
-+	return streamConsoleHistory(ctx, packed, waHistorySync.HistorySync_HistorySyncType(notif.GetSyncType()), func(chunk *waHistorySync.HistorySync) error {
++	return streamConsoleHistoryFrom(ctx, source, size, waHistorySync.HistorySync_HistorySyncType(notif.GetSyncType()), func(chunk *waHistorySync.HistorySync) error {
 +		if err := ctx.Err(); err != nil {
 +			return err
 +		}
@@ -684,8 +703,8 @@
 +	return dst, err
 +}
 +
-+func scanHistory(ctx context.Context, packed []byte, visit func(protowire.Number, []byte, *io.LimitedReader) error) error {
-+	reader, err := zlib.NewReader(bytes.NewReader(packed))
++func scanHistory(ctx context.Context, source io.ReaderAt, size int64, visit func(protowire.Number, []byte, *io.LimitedReader) error) error {
++	reader, err := zlib.NewReader(io.NewSectionReader(source, 0, size))
 +	if err != nil {
 +		return err
 +	}
@@ -700,9 +719,9 @@
 +
 +// A second cursor reads the conversation metadata ahead of its messages.
 +// Protobuf fields can arrive in any order, including the chat ID after a message.
-+func conversationHeaders(ctx context.Context, packed []byte) iter.Seq2[[]byte, error] {
++func conversationHeaders(ctx context.Context, source io.ReaderAt, size int64) iter.Seq2[[]byte, error] {
 +	return func(yield func([]byte, error) bool) {
-+		err := scanHistory(ctx, packed, func(n protowire.Number, _ []byte, v *io.LimitedReader) error {
++		err := scanHistory(ctx, source, size, func(n protowire.Number, _ []byte, v *io.LimitedReader) error {
 +			if n != 2 {
 +				return nil
 +			}
@@ -734,6 +753,10 @@
 +}
 +
 +func streamConsoleHistory(ctx context.Context, packed []byte, kind waHistorySync.HistorySync_HistorySyncType, accept func(*waHistorySync.HistorySync) error) error {
++	return streamConsoleHistoryFrom(ctx, bytes.NewReader(packed), int64(len(packed)), kind, accept)
++}
++
++func streamConsoleHistoryFrom(ctx context.Context, source io.ReaderAt, size int64, kind waHistorySync.HistorySync_HistorySyncType, accept func(*waHistorySync.HistorySync) error) error {
 +	options := proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 64}
 +	emit := func(data []byte) error {
 +		history := waHistorySync.HistorySync{SyncType: kind.Enum()}
@@ -745,7 +768,7 @@
 +	// Install global identities before resolving any conversation.
 +	var batch []byte
 +	count := 0
-+	err := scanHistory(ctx, packed, func(n protowire.Number, h []byte, v *io.LimitedReader) error {
++	err := scanHistory(ctx, source, size, func(n protowire.Number, h []byte, v *io.LimitedReader) error {
 +		switch n {
 +		case 1:
 +			if _, wire, num := protowire.ConsumeTag(h); num > 0 && wire == protowire.VarintType {
@@ -753,7 +776,7 @@
 +				kind = waHistorySync.HistorySync_HistorySyncType(value)
 +			}
 +			return nil
-+		case 7, 8, 15, 16, 19, 20:
++		case 7, 8, 11, 15, 16, 19, 20, 22:
 +		default:
 +			return nil
 +		}
@@ -780,9 +803,9 @@
 +			return err
 +		}
 +	}
-+	next, stop := iter.Pull2(conversationHeaders(ctx, packed))
++	next, stop := iter.Pull2(conversationHeaders(ctx, source, size))
 +	defer stop()
-+	return scanHistory(ctx, packed, func(n protowire.Number, _ []byte, v *io.LimitedReader) error {
++	return scanHistory(ctx, source, size, func(n protowire.Number, _ []byte, v *io.LimitedReader) error {
 +		if n != 2 {
 +			return nil
 +		}
@@ -810,16 +833,19 @@
 +			if int64(len(fields))+size > consoleHistoryBatchBytes {
 +				return fmt.Errorf("history message exceeds batch limit")
 +			}
-+			if count == consoleHistoryBatchItems || int64(len(batch))+size > consoleHistoryBatchBytes {
++			if count == consoleHistoryMessageBatch || int64(len(batch))+size > consoleHistoryBatchBytes {
 +				if err := flush(); err != nil {
 +					return err
 +				}
 +				batch, count = append(batch[:0], fields...), 0
 +			}
 +			count++
-+			var err error
-+			batch, err = appendField(batch, h, v)
-+			return err
++			raw, err := appendField(nil, nil, v)
++			if err != nil { return err }
++			projected, err := projectHistoryMessage(raw, historyEntry, 12)
++			if err != nil { return err }
++			batch = protowire.AppendBytes(protowire.AppendTag(batch, n, protowire.BytesType), projected)
++			return nil
 +		})
 +		if err != nil {
 +			return err
@@ -829,7 +855,7 @@
 +}
 --- /dev/null
 +++ b/console_stream_guard_test.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +package whatsmeow
 +
 +import (
@@ -854,12 +880,13 @@
 +	for i := 0; i < 101; i++ {
 +		h.Conversations[0].Messages = append(h.Conversations[0].Messages, &waHistorySync.HistorySyncMsg{})
 +		h.InlineContacts = append(h.InlineContacts, &waHistorySync.InlineContact{Username: new(fmt.Sprintf("Contact %d", i))})
++		h.RecentStickers = append(h.RecentStickers, &waHistorySync.StickerMetadata{LastStickerSentTS: new(int64(i+1))})
 +	}
 +	raw, err := proto.Marshal(h)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	messages, contacts, empty := 0, 0, 0
++	messages, contacts, empty, stickers := 0, 0, 0, 0
 +	var packed bytes.Buffer
 +	w := zlib.NewWriter(&packed)
 +	if _, err := w.Write(raw); err != nil {
@@ -873,6 +900,7 @@
 +			t.Fatal("metadata batch exceeded its bounds")
 +		}
 +		contacts += len(chunk.InlineContacts)
++		stickers += len(chunk.RecentStickers)
 +		for _, conversation := range chunk.Conversations {
 +			if conversation.GetID() == "empty@g.us" {
 +				empty++
@@ -888,8 +916,8 @@
 +		}
 +		return nil
 +	})
-+	if err != nil || contacts != 101 || messages != 101 || empty != 1 {
-+		t.Fatalf("streamed contacts=%d messages=%d empty=%d, err=%v", contacts, messages, empty, err)
++	if err != nil || contacts != 101 || messages != 101 || empty != 1 || stickers != 101 {
++		t.Fatalf("streamed contacts=%d messages=%d empty=%d stickers=%d, err=%v", contacts, messages, empty, stickers, err)
 +	}
 +}
 --- a/appstate.go
@@ -908,14 +936,17 @@
  	}
  	cli.appStateSyncLock.Lock()
  	defer cli.appStateSyncLock.Unlock()
-@@ -204,6 +211,12 @@
+@@ -204,6 +211,15 @@
++        if eventsToDispatch == nil && len(mutation.Index)>=2 && mutation.Index[0]==appstate.IndexFavoriteSticker && mutation.Operation==waServerSync.SyncdMutation_SET {
++            cli.dispatchEvent(&events.AppState{Index:mutation.Index, SyncActionValue:mutation.Action})
++        }
  		evt := cli.dispatchAppState(ctx, name, mutation, fullSync)
  		if eventsToDispatch != nil && evt != nil {
  			*eventsToDispatch = append(*eventsToDispatch, evt)
 +		} else {
 +			// Keep chat state without replaying all contact events.
 +			switch evt.(type) {
-+			case *events.Pin, *events.MarkChatAsRead:
++			case *events.Pin, *events.MarkChatAsRead, *events.DeleteChat, *events.ClearChat, *events.DeleteForMe:
 +				cli.dispatchEvent(evt)
 +			}
  		}
@@ -1010,3 +1041,811 @@
 +	runtime.Gosched()
 +	return key, nil
  })
+--- /dev/null
++++ b/console_history_fields.go
+@@ -0,0 +1,133 @@
++package whatsmeow
++
++import "google.golang.org/protobuf/encoding/protowire"
++
++// History is a display import. Project the wire message before handing it to
++// protobuf so nested quoted messages and unused features cannot initialize
++// their entire descriptor graph on the console.
++type historyFields uint8
++
++const (
++	historyEntry historyFields = iota + 1
++	historyWebMessage
++	historyMessage
++	historyWrapper
++	historyDeviceSent
++	historyProtocol
++	historyImage
++	historyVideo
++	historyAudio
++	historySticker
++	historyText
++	historyContext
++)
++
++func (fields historyFields) field(number protowire.Number) (keep bool, nested historyFields) {
++	switch fields {
++	case historyEntry: // HistorySyncMsg
++		if number == 1 {
++			return true, historyWebMessage
++		}
++	case historyWebMessage: // WebMessageInfo
++		switch number {
++		case 2:
++			return true, historyMessage
++		case 1, 3, 4, 5, 19, 24, 49, 51:
++			return true, 0 // key, time, status, authors and secret
++		}
++	case historyMessage: // Message
++		switch number {
++		case 1, 7:
++			return true, 0 // Text and document marker (handled below).
++		case 3:
++			return true, historyImage
++		case 6:
++			return true, historyText
++		case 8:
++			return true, historyAudio
++		case 9:
++			return true, historyVideo
++		case 12:
++			return true, historyProtocol
++		case 26:
++			return true, historySticker
++		case 31:
++			return true, historyDeviceSent
++		case 35:
++			return true, historyContext
++		case 37, 40, 53, 55, 58, 59, 62, 67, 74, 118, 134:
++			return true, historyWrapper
++		}
++	case historyWrapper:
++		if number == 1 {
++			return true, historyMessage
++		}
++	case historyDeviceSent:
++		switch number {
++		case 1, 3:
++			return true, 0
++		case 2:
++			return true, historyMessage
++		}
++	case historyProtocol:
++		switch number {
++		case 1, 2:
++			return true, 0 // key and type
++		case 14:
++			return true, historyMessage // edited message
++		}
++	case historyImage:
++		return number <= 9 || number == 11 || number == 16 || number == 25, 0
++	case historyVideo:
++		return number <= 11 || number == 13 || number == 20, 0
++	case historyAudio:
++		return number <= 9 || number == 21, 0
++	case historySticker:
++		if number == 26 {
++			return true, historyAudio
++		}
++		return number <= 13 || number == 16 || number == 21, 0
++	case historyText, historyContext:
++		return (fields == historyText && number == 1) || (fields == historyContext && number == 3), 0
++	}
++	return false, 0
++}
++
++func projectHistoryMessage(raw []byte, fields historyFields, depth int) ([]byte, error) {
++	var out []byte
++	for len(raw) > 0 {
++		number, wire, length := protowire.ConsumeField(raw)
++		if length < 0 {
++			return nil, protowire.ParseError(length)
++		}
++		field := raw[:length]
++		raw = raw[length:]
++		keep, nested := fields.field(number)
++		if !keep {
++			continue
++		}
++		if fields == historyMessage && number == 7 && wire == protowire.BytesType {
++			// The inbox displays only the document marker.
++			out = protowire.AppendBytes(protowire.AppendTag(out, number, wire), nil)
++			continue
++		}
++		if nested == 0 {
++			out = append(out, field...)
++			continue
++		}
++		if wire != protowire.BytesType || depth == 0 {
++			continue
++		}
++		_, _, tagSize := protowire.ConsumeTag(field)
++		child, size := protowire.ConsumeBytes(field[tagSize:])
++		if size < 0 {
++			return nil, protowire.ParseError(size)
++		}
++		filtered, err := projectHistoryMessage(child, nested, depth-1)
++		if err != nil {
++			return nil, err
++		}
++		out = protowire.AppendBytes(protowire.AppendTag(out, number, wire), filtered)
++	}
++	return out, nil
++}
+--- /dev/null
++++ b/console_projected_history_test.go
+@@ -0,0 +1,107 @@
++package whatsmeow
++
++import (
++	"bytes"
++	"compress/zlib"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waCommon"
++	"go.mau.fi/whatsmeow/proto/waE2E"
++	"go.mau.fi/whatsmeow/proto/waHistorySync"
++	"go.mau.fi/whatsmeow/proto/waWeb"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestConsoleHistoryProjectsQuotedMedia(t *testing.T) {
++	image := &waE2E.ImageMessage{
++		Caption: new("original caption"), URL: new("https://media.example.whatsapp.net/image"),
++		DirectPath: new("/image"), FileLength: new(uint64(114)),
++		MediaKey: bytes.Repeat([]byte{1}, 32), FileSHA256: bytes.Repeat([]byte{2}, 32),
++		FileEncSHA256: bytes.Repeat([]byte{3}, 32), JPEGThumbnail: []byte{0xff, 0xd8, 0xff, 0xd9},
++	}
++	message := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
++		Text: new("a reply"), ContextInfo: &waE2E.ContextInfo{QuotedMessage: &waE2E.Message{
++			ImageMessage: image,
++		}},
++	}}
++	media := &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{
++		Message: &waE2E.Message{ImageMessage: image},
++	}}
++	conv := &waHistorySync.Conversation{ID: new("123@g.us")}
++	secret := bytes.Repeat([]byte{8}, 32)
++	for n := range 20 {
++		body := message
++		if n%2 == 1 {
++			body = media
++		}
++		conv.Messages = append(conv.Messages, &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
++			Key:         &waCommon.MessageKey{ID: new("id"), Participant: new("555@s.whatsapp.net")},
++			Participant: new("555@s.whatsapp.net"), MessageSecret: secret, Message: body,
++		}})
++	}
++	raw, err := proto.Marshal(&waHistorySync.HistorySync{
++		SyncType: waHistorySync.HistorySync_RECENT.Enum(), Conversations: []*waHistorySync.Conversation{conv},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var packed bytes.Buffer
++	writer := zlib.NewWriter(&packed)
++	if _, err := writer.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatal(err)
++	}
++	count := 0
++	err = streamConsoleHistoryFrom(t.Context(), bytes.NewReader(packed.Bytes()), int64(packed.Len()),
++		waHistorySync.HistorySync_RECENT, func(chunk *waHistorySync.HistorySync) error {
++			for _, conversation := range chunk.Conversations {
++				if len(conversation.Messages) > 4 {
++					t.Fatal("message batch exceeded four entries")
++				}
++				for _, item := range conversation.Messages {
++					web := item.GetMessage()
++					if web.GetKey().GetParticipant() != "555@s.whatsapp.net" ||
++						!bytes.Equal(web.GetMessageSecret(), secret) {
++						t.Fatal("lost sender or message secret")
++					}
++					if count%2 == 0 {
++						reply := web.GetMessage().GetExtendedTextMessage()
++						if reply.GetText() != "a reply" || reply.GetContextInfo() != nil {
++							t.Fatal("reply text must survive without decoding quoted media")
++						}
++					} else if !proto.Equal(web.GetMessage().GetViewOnceMessageV2().GetMessage().GetImageMessage(), image) {
++						t.Fatal("lost view-once wrapper or original image download fields")
++					}
++					count++
++				}
++			}
++			return nil
++		})
++	if err != nil || count != 20 {
++		t.Fatalf("imported %d messages, err=%v", count, err)
++	}
++}
++
++func TestConsoleHistoryRetainsRevocationStub(t *testing.T) {
++	message := &waWeb.WebMessageInfo{
++		Key: &waCommon.MessageKey{ID: new("revoked-id")},
++		MessageStubType: waWeb.WebMessageInfo_REVOKE.Enum(),
++	}
++	raw, err := proto.Marshal(&waHistorySync.HistorySyncMsg{Message: message})
++	if err != nil {
++		t.Fatal(err)
++	}
++	filtered, err := projectHistoryMessage(raw, historyEntry, 12)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var entry waHistorySync.HistorySyncMsg
++	if err := proto.Unmarshal(filtered, &entry); err != nil {
++		t.Fatal(err)
++	}
++	if !proto.Equal(entry.GetMessage(), message) {
++		t.Fatal("history projection dropped the revocation stub or its message ID")
++	}
++}
+--- a/appstate/decode.go
++++ b/appstate/decode.go
+@@ -33,0 +34,1 @@
++	ConsoleSnapshot func(context.Context, func([]Mutation) error) (HashState, []byte, error)
+--- a/appstate.go
++++ b/appstate.go
+@@ -177,0 +178,15 @@
++	if patches.ConsoleSnapshot != nil {
++		next, missingKey, err := patches.ConsoleSnapshot(ctx, func(batch []appstate.Mutation) error {
++			return cli.collectEventsToDispatch(ctx, name, batch, fullSync, eventsToDispatch)
++		})
++		if err != nil {
++			if errors.Is(err, appstate.ErrKeyNotFound) && len(missingKey) > 0 {
++				go cli.requestAppStateKeys(context.WithoutCancel(ctx), [][]byte{missingKey})
++			} else {
++				cli.dispatchEvent(&events.AppStateSyncError{Name: name, FullSync: fullSync, Error: err})
++			}
++			return state, fmt.Errorf("failed to apply app state %s snapshot: %w", name, err)
++		}
++		state = next
++		patches.Snapshot = nil
++	}
+@@ -526,1 +541,1 @@
+-	return appstate.ParsePatchList(ctx, &collection, cli.downloadExternalAppStateBlob)
++	return cli.parseConsoleAppState(ctx, &collection, name)
+--- a/store/sqlstore/store.go
++++ b/store/sqlstore/store.go
+@@ -1134,0 +1135,4 @@
++
++func (s *SQLStore) DoConsoleAppStateTxn(ctx context.Context, work func(context.Context) error) error {
++	return s.db.DoTxn(ctx, nil, work)
++}
+--- /dev/null
++++ b/console_appstate.go
+@@ -0,0 +1,129 @@
++package whatsmeow
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++
++	"go.mau.fi/whatsmeow/appstate"
++	waBinary "go.mau.fi/whatsmeow/binary"
++	"go.mau.fi/whatsmeow/proto/waServerSync"
++	"google.golang.org/protobuf/encoding/protowire"
++	"google.golang.org/protobuf/proto"
++)
++
++func (cli *Client) parseConsoleAppState(ctx context.Context, collection *waBinary.Node, name appstate.WAPatchName) (*appstate.PatchList, error) {
++	snapshot := collection.GetChildByTag("snapshot")
++	if cli.ConsoleHistoryFile == nil || snapshot.Tag != "snapshot" {
++		return appstate.ParsePatchList(ctx, collection, cli.downloadExternalAppStateBlob)
++	}
++	raw, ok := snapshot.Content.([]byte)
++	if !ok {
++		return nil, errors.New("invalid app state snapshot reference")
++	}
++	var ref waServerSync.ExternalBlobReference
++	if err := proto.Unmarshal(raw, &ref); err != nil {
++		return nil, err
++	}
++	patchNode := *collection
++	patchNode.Content = []waBinary.Node{collection.GetChildByTag("patches")}
++	list, err := appstate.ParsePatchList(ctx, &patchNode, cli.downloadExternalAppStateBlob)
++	if err != nil {
++		return nil, err
++	}
++	list.Snapshot = &waServerSync.SyncdSnapshot{} // Marks this response as a snapshot for the version checks.
++	list.ConsoleSnapshot = func(work context.Context, emit func([]appstate.Mutation) error) (appstate.HashState, []byte, error) {
++		return cli.applyConsoleSnapshot(work, name, &ref, emit)
++	}
++	return list, nil
++}
++
++func (cli *Client) applyConsoleSnapshot(
++	ctx context.Context, name appstate.WAPatchName, ref *waServerSync.ExternalBlobReference,
++	emit func([]appstate.Mutation) error,
++) (appstate.HashState, []byte, error) {
++	const limit = 1 << 20
++	empty := appstate.HashState{}
++	if ref.GetFileSizeBytes() > limit {
++		return empty, nil, errors.New("app state snapshot exceeds SD limit")
++	}
++	file, closeFile, err := cli.ConsoleHistoryFile(ctx)
++	if err != nil {
++		return empty, nil, err
++	}
++	defer closeFile()
++	if err = cli.DownloadToFile(ctx, ref, file); err != nil {
++		return empty, nil, err
++	}
++	size, err := file.Seek(0, io.SeekEnd)
++	if err != nil {
++		return empty, nil, err
++	}
++	if size > limit {
++		return empty, nil, errors.New("app state snapshot exceeds SD limit")
++	}
++	meta, err := consoleSnapshotHeader(ctx, file, size)
++	if err != nil {
++		return empty, nil, err
++	}
++	return cli.appStateProc.ApplyConsoleSnapshot(ctx, name, meta,
++		func(work context.Context, accept func(*waServerSync.SyncdRecord) error) error {
++			count := 0
++			return consoleSnapshotRecords(work, file, size, func(record *waServerSync.SyncdRecord) error {
++				err := accept(record)
++				count++
++				if err == nil && count%32 == 0 && cli.ConsoleAppStateCheckpoint != nil {
++					cli.ConsoleAppStateCheckpoint()
++				}
++				return err
++			})
++		}, emit)
++}
++
++func consoleSnapshotHeader(ctx context.Context, source io.ReaderAt, size int64) (*waServerSync.SyncdSnapshot, error) {
++	var header []byte
++	err := readFields(ctx, bufio.NewReaderSize(io.NewSectionReader(source, 0, size), 2048),
++		func(number protowire.Number, tag []byte, value *io.LimitedReader) error {
++			if number != 1 && number != 3 && number != 4 {
++				return nil
++			}
++			if int64(len(header)+len(tag))+value.N > 512 {
++				return errors.New("app state snapshot header exceeds limit")
++			}
++			var err error
++			header, err = appendField(header, tag, value)
++			return err
++		})
++	if err != nil {
++		return nil, err
++	}
++	var snapshot waServerSync.SyncdSnapshot
++	err = proto.Unmarshal(header, &snapshot)
++	return &snapshot, err
++}
++
++func consoleSnapshotRecords(ctx context.Context, source io.ReaderAt, size int64, accept func(*waServerSync.SyncdRecord) error) error {
++	raw := make([]byte, 0, 4096)
++	options := proto.UnmarshalOptions{DiscardUnknown: true}
++	return readFields(ctx, bufio.NewReaderSize(io.NewSectionReader(source, 0, size), 2048),
++		func(number protowire.Number, _ []byte, value *io.LimitedReader) error {
++			if number != 2 {
++				return nil
++			}
++			if value.N == 0 || value.N > 16<<10 {
++				return fmt.Errorf("app state record exceeds console budget: %d", value.N)
++			}
++			var err error
++			raw, err = appendField(raw[:0], nil, value)
++			if err != nil {
++				return err
++			}
++			var record waServerSync.SyncdRecord
++			if err := options.Unmarshal(raw, &record); err != nil {
++				return err
++			}
++			return accept(&record)
++		})
++}
+--- /dev/null
++++ b/appstate/console_snapshot.go
+@@ -0,0 +1,121 @@
++package appstate
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"runtime"
++
++	"go.mau.fi/whatsmeow/proto/waServerSync"
++	"go.mau.fi/whatsmeow/store"
++)
++
++const ConsoleSnapshotBatch = 4
++
++// ApplyConsoleSnapshot reads the same authenticated file three times: verify
++// every record and the snapshot hash, commit the MACs, then emit the actions.
++// Actions cannot escape from a partially received or invalid snapshot.
++func (proc *Processor) ApplyConsoleSnapshot(
++	ctx context.Context, name WAPatchName, meta *waServerSync.SyncdSnapshot,
++	scan func(context.Context, func(*waServerSync.SyncdRecord) error) error,
++	emit func([]Mutation) error,
++) (HashState, []byte, error) {
++	original := HashState{}
++	state := HashState{Version: meta.GetVersion().GetVersion()}
++	if state.Version == 0 || len(meta.GetMac()) != 32 {
++		return original, nil, errors.New("invalid app state snapshot header")
++	}
++
++	batch := make([]*waServerSync.SyncdMutation, 0, ConsoleSnapshotBatch)
++	inBatches := func(ctx context.Context, work func([]*waServerSync.SyncdMutation) error) error {
++		flush := func() error {
++			err := work(batch)
++			clear(batch)
++			batch = batch[:0]
++			runtime.Gosched()
++			return err
++		}
++		err := scan(ctx, func(record *waServerSync.SyncdRecord) error {
++			size := len(record.GetValue().GetBlob())
++			if size < 64 || (size-48)%16 != 0 || len(record.GetIndex().GetBlob()) != 32 {
++				return errors.New("invalid snapshot record")
++			}
++			batch = append(batch, &waServerSync.SyncdMutation{
++				Operation: waServerSync.SyncdMutation_SET.Enum(), Record: record,
++			})
++			if len(batch) == cap(batch) {
++				return flush()
++			}
++			return nil
++		})
++		if err == nil && len(batch) != 0 {
++			err = flush()
++		}
++		return err
++	}
++
++	var missing []byte
++	err := inBatches(ctx, func(batch []*waServerSync.SyncdMutation) error {
++		if _, err := state.updateHash(batch, func([]byte, int) ([]byte, error) { return nil, nil }); err != nil {
++			return err
++		}
++		for i, mutation := range batch {
++			_, _, _, _, _, err := proc.decodeMutation(ctx, mutation, i, true)
++			if err != nil {
++				if errors.Is(err, ErrKeyNotFound) {
++					missing = mutation.GetRecord().GetKeyID().GetID()
++				}
++				return err
++			}
++		}
++		return nil
++	})
++	if err != nil {
++		return original, missing, err
++	}
++	signingKey := meta.GetKeyID().GetID()
++	if _, err := proc.validateSnapshotMAC(ctx, name, state, signingKey, meta.GetMac()); err != nil {
++		return original, signingKey, err
++	}
++
++	tx, ok := proc.Store.AppState.(interface {
++		DoConsoleAppStateTxn(context.Context, func(context.Context) error) error
++	})
++	if !ok {
++		return original, nil, errors.New("app state snapshot requires a transactional store")
++	}
++	err = tx.DoConsoleAppStateTxn(ctx, func(txCtx context.Context) error {
++		if err := proc.Store.AppState.DeleteAppStateVersion(txCtx, string(name)); err != nil {
++			return err
++		}
++		if err := proc.Store.AppState.PutAppStateVersion(txCtx, string(name), state.Version, state.Hash); err != nil {
++			return err
++		}
++		return inBatches(txCtx, func(batch []*waServerSync.SyncdMutation) error {
++			macs := make([]store.AppStateMutationMAC, 0, len(batch))
++			for _, mutation := range batch {
++				record := mutation.GetRecord()
++				value := record.GetValue().GetBlob()
++				macs = append(macs, store.AppStateMutationMAC{
++					IndexMAC: record.GetIndex().GetBlob(), ValueMAC: value[len(value)-32:],
++				})
++			}
++			return proc.Store.AppState.PutAppStateMutationMACs(txCtx, string(name), state.Version, macs)
++		})
++	})
++	if err != nil {
++		return original, nil, err
++	}
++
++	err = inBatches(ctx, func(batch []*waServerSync.SyncdMutation) error {
++		var out patchOutput
++		if err := proc.decodeMutations(ctx, batch, &out, true, state.Version, nil); err != nil {
++			return err
++		}
++		return emit(out.Mutations)
++	})
++	if err != nil {
++		return original, nil, fmt.Errorf("failed to apply snapshot actions: %w", err)
++	}
++	return state, nil, nil
++}
+--- /dev/null
++++ b/appstate/console_snapshot_test.go
+@@ -0,0 +1,132 @@
++package appstate
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waServerSync"
++	"go.mau.fi/whatsmeow/proto/waSyncAction"
++	"go.mau.fi/whatsmeow/store"
++	"go.mau.fi/whatsmeow/util/cbcutil"
++	"google.golang.org/protobuf/proto"
++)
++
++type snapshotTestStore struct {
++	store.NoopStore
++	version      uint64
++	hash         [128]byte
++	records      int
++	transactions int
++}
++
++func (s *snapshotTestStore) DoConsoleAppStateTxn(ctx context.Context, work func(context.Context) error) error {
++	s.transactions++
++	return work(ctx)
++}
++
++func (s *snapshotTestStore) DeleteAppStateVersion(context.Context, string) error {
++	s.records = 0
++	s.version = 0
++	return nil
++}
++
++func (s *snapshotTestStore) PutAppStateVersion(_ context.Context, _ string, version uint64, hash [128]byte) error {
++	s.version = version
++	s.hash = hash
++	return nil
++}
++
++func (s *snapshotTestStore) PutAppStateMutationMACs(_ context.Context, _ string, _ uint64, values []store.AppStateMutationMAC) error {
++	if len(values) > ConsoleSnapshotBatch {
++		return fmt.Errorf("oversized commit batch: %d", len(values))
++	}
++	s.records += len(values)
++	return nil
++}
++
++func TestConsoleSnapshotVerifiesBeforeApplyingBatches(t *testing.T) {
++	const name = WAPatchRegularLow
++	keys := expandAppStateKeys(bytes.Repeat([]byte{0x73}, 32))
++	state := HashState{Version: 42}
++	var records []*waServerSync.SyncdMutation
++	iv := bytes.Repeat([]byte{0x55}, 16)
++	for i := range 640 {
++		key := []byte{0x21}
++		index, err := json.Marshal([]string{IndexPin, fmt.Sprintf("test%d@s.whatsapp.net", i)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		raw, err := proto.Marshal(&waSyncAction.SyncActionData{
++			Index: index, Version: new(int32(5)), Padding: bytes.Repeat([]byte{byte(i)}, 118),
++			Value: &waSyncAction.SyncActionValue{PinAction: &waSyncAction.PinAction{Pinned: new(true)}},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		ciphertext, err := cbcutil.Encrypt(keys.ValueEncryption, iv, raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		content := append(bytes.Clone(iv), ciphertext...)
++		mac := generateContentMAC(waServerSync.SyncdMutation_SET, content, key, keys.ValueMAC)
++		records = append(records, &waServerSync.SyncdMutation{
++			Operation: waServerSync.SyncdMutation_SET.Enum(),
++			Record: &waServerSync.SyncdRecord{
++				Index: &waServerSync.SyncdIndex{Blob: concatAndHMAC(sha256.New, keys.Index, index)},
++				Value: &waServerSync.SyncdValue{Blob: append(content, mac...)},
++				KeyID: &waServerSync.KeyId{ID: key},
++			},
++		})
++	}
++	if _, err := state.updateHash(records, func([]byte, int) ([]byte, error) { return nil, nil }); err != nil {
++		t.Fatal(err)
++	}
++	meta := &waServerSync.SyncdSnapshot{
++		Version: &waServerSync.SyncdVersion{Version: &state.Version}, Mac: state.generateSnapshotMAC(name, keys.SnapshotMAC),
++		KeyID: records[0].GetRecord().GetKeyID(),
++	}
++	for _, corrupt := range []bool{false, true} {
++		label := "valid"
++		if corrupt {
++			label = "corrupt last record"
++		}
++		t.Run(label, func(t *testing.T) {
++			if corrupt {
++				value := records[len(records)-1].GetRecord().GetValue().Blob
++				value[32] ^= 1
++				defer func() { value[32] ^= 1 }()
++			}
++			st := &snapshotTestStore{}
++			proc := NewProcessor(&store.Device{AppState: st}, nil)
++			// Pre-populate the same key cache used by normal decoding.
++			proc.keyCache["IQ"] = keys
++			count := 0
++			got, _, err := proc.ApplyConsoleSnapshot(t.Context(), name, meta,
++				func(_ context.Context, visit func(*waServerSync.SyncdRecord) error) error {
++					for _, item := range records {
++						if err := visit(item.GetRecord()); err != nil {
++							return err
++						}
++					}
++					return nil
++				}, func(batch []Mutation) error {
++					if st.version != state.Version || len(batch) > ConsoleSnapshotBatch {
++						t.Fatal("actions were emitted before the verified state commit or in an oversized batch")
++					}
++					count += len(batch)
++					return nil
++				})
++			if corrupt {
++				if err == nil || count != 0 || st.transactions != 0 {
++					t.Fatalf("corrupt snapshot reached storage: %d, %d, %v", count, st.transactions, err)
++				}
++			} else if err != nil || got != state || st.hash != state.Hash || st.records != len(records) || count != len(records) {
++				t.Fatalf("snapshot not fully applied: records=%d actions=%d error=%v", st.records, count, err)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/console_appstate_test.go
+@@ -0,0 +1,52 @@
++package whatsmeow
++
++import (
++	"bytes"
++	"os"
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waServerSync"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestConsoleAppStateReadsLargeSnapshotFromFile(t *testing.T) {
++	wire := &waServerSync.SyncdSnapshot{
++		Version: &waServerSync.SyncdVersion{Version: new(uint64(77))},
++		KeyID:   &waServerSync.KeyId{ID: []byte{1, 2, 3}},
++		Mac:     bytes.Repeat([]byte{4}, 32),
++	}
++	for i := range 800 {
++		wire.Records = append(wire.Records, &waServerSync.SyncdRecord{
++			Index: &waServerSync.SyncdIndex{Blob: bytes.Repeat([]byte{byte(i)}, 32)},
++			Value: &waServerSync.SyncdValue{Blob: bytes.Repeat([]byte{byte(i)}, 210)},
++		})
++	}
++	raw, err := proto.Marshal(wire)
++	if err != nil {
++		t.Fatal(err)
++	}
++	file, err := os.CreateTemp(t.TempDir(), "snapshot")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	if _, err := file.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	meta, err := consoleSnapshotHeader(t.Context(), file, int64(len(raw)))
++	if err != nil || meta.GetVersion().GetVersion() != 77 || len(meta.GetRecords()) != 0 ||
++		!bytes.Equal(meta.GetMac(), wire.GetMac()) || !proto.Equal(meta.GetKeyID(), wire.GetKeyID()) {
++		t.Fatalf("snapshot header: %v, err=%v", meta, err)
++	}
++	seen := 0
++	err = consoleSnapshotRecords(t.Context(), file, int64(len(raw)), func(record *waServerSync.SyncdRecord) error {
++		if seen >= len(wire.Records) || !proto.Equal(record, wire.Records[seen]) {
++			t.Fatalf("unexpected record %d", seen)
++		}
++		seen++
++		return nil
++	})
++	if err != nil || seen != 800 {
++		t.Fatalf("scanned %d records: %v", seen, err)
++	}
++}
+--- a/types/jid.go
++++ b/types/jid.go
+@@ -14,1 +13,0 @@
+-	"regexp"
+@@ -127,2 +125,0 @@
+-var botUserRegex = regexp.MustCompile(`^1313555\d{4}$|^131655500\d{2}$`)
+-
+@@ -130,1 +127,21 @@
+-	return (jid.Server == DefaultUserServer && botUserRegex.MatchString(jid.User) && jid.Device == 0) || jid.Server == BotServer
++	if jid.Server == BotServer {
++		return true
++	}
++	if jid.Server != DefaultUserServer || jid.Device != 0 || len(jid.User) != 11 {
++		return false
++	}
++	var digits string
++	switch {
++	case strings.HasPrefix(jid.User, "1313555"):
++		digits = jid.User[7:]
++	case strings.HasPrefix(jid.User, "131655500"):
++		digits = jid.User[9:]
++	default:
++		return false
++	}
++	for i := range len(digits) {
++		if digits[i] < '0' || digits[i] > '9' {
++			return false
++		}
++	}
++	return true
+--- /dev/null
++++ b/types/jid_console_test.go
+@@ -0,0 +1,24 @@
++package types
++
++import (
++	"regexp"
++	"testing"
++)
++
++func TestConsoleBotJIDMatchesPattern(t *testing.T) {
++	previous := regexp.MustCompile(`^1313555\d{4}$|^131655500\d{2}$`)
++	for _, user := range []string{
++		"", "13135550001", "13165550099", "1313555000", "131355500011",
++		"13165550100", "1316555009a", "13135550001\n", "1313555１２３４",
++	} {
++		for _, server := range []string{DefaultUserServer, HiddenUserServer, BotServer} {
++			for _, device := range []uint16{0, 7} {
++				jid := JID{User: user, Server: server, Device: device}
++				want := server == BotServer || server == DefaultUserServer && device == 0 && previous.MatchString(user)
++				if jid.IsBot() != want {
++					t.Errorf("IsBot(%#v) differs from the original pattern", jid)
++				}
++			}
++		}
++	}
++}
+--- a/download-to-file.go
++++ b/download-to-file.go
+@@ -104,1 +104,5 @@
+-		mediaURL := fmt.Sprintf("https://%s%s&hash=%s&mms-type=%s&__wa-mms=", host.Hostname, directPath, base64.URLEncoding.EncodeToString(encFileHash), mmsType)
++		separator := "?"
++		if strings.Contains(directPath, "?") {
++			separator = "&"
++		}
++		mediaURL := fmt.Sprintf("https://%s%s%shash=%s&mms-type=%s&__wa-mms=", host.Hostname, directPath, separator, base64.URLEncoding.EncodeToString(encFileHash), mmsType)
+@@ -143,1 +147,1 @@
+-		} else if _, err = io.Copy(hasher, file); err != nil {
++		} else if _, err = copyConsoleMedia(hasher, file); err != nil {
+@@ -157,1 +161,1 @@
+-	} else if _, err = io.Copy(hasher, file); err != nil {
++	} else if _, err = copyConsoleMedia(hasher, file); err != nil {
+@@ -207,1 +211,1 @@
+-	n, err := io.Copy(file, io.TeeReader(resp.Body, hasher))
++	n, err := copyConsoleMedia(file, io.TeeReader(resp.Body, hasher))
+@@ -242,1 +246,1 @@
+-	_, err = io.Copy(h, file)
++	_, err = copyConsoleMedia(h, file)
+@@ -250,0 +255,5 @@
++
++// Keep the disk transfer scratch buffer small on the console.
++func copyConsoleMedia(dst io.Writer, src io.Reader) (int64, error) {
++	return io.CopyBuffer(dst, src, make([]byte, 8<<10))
++}
