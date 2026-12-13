@@ -25,4 +25,8 @@ The launcher expects the `org.azahar_emu.Azahar` Flatpak. It keeps its SD card a
 
 For a chat UI change, open a conversation, try the action you changed, then switch chats and come back. For sync work, mention whether you tested pairing a new device or restoring a saved session. For memory issues or HOME Menu behavior, a result from an original 3DS is especially helpful.
 
+After `make build` or `make cia`, run `make test-stress` to replay duplicate history batches and live messages while a mocked CDN stalls a photo download. The suite also checks inbox state, retries and cancellation, and repeated camera, gallery, microphone, sticker and update actions with mocked console services. Run `make test` for the regular Go and WASI tests.
+
+The mocks leave actual WhatsApp pairing and delivery, CIA installation, and native camera, audio and HOME Menu behavior to emulator or hardware testing.
+
 If the app crashes, copy `/3ds/whats3ds/runtime.log` from the SD card before relaunching. In a pull request, tell us what you tried, where you tried it, and what happened. Blur contact details in screenshots.
