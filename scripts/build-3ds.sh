@@ -51,10 +51,23 @@ if [ ! -f "$meow_console/.console.patch" ] || ! cmp -s "$meow_patch" "$meow_cons
     rm -rf "$meow_console"
     mv "$meow_stage" "$meow_console"
 fi
+signal=$(go list -m -f '{{.Dir}}' go.mau.fi/libsignal)
+signal_console="$root/build/tools/$(basename "$signal")-console"
+signal_patch="$root/scripts/libsignal-console.patch"
+if [ ! -f "$signal_console/.console.patch" ] || ! cmp -s "$signal_patch" "$signal_console/.console.patch"; then
+    signal_stage=$(mktemp -d "$root/build/tools/libsignal-console.XXXXXX")
+    cp -R "$signal/." "$signal_stage/"
+    chmod -R u+w "$signal_stage"
+    patch -d "$signal_stage" -p1 --batch < "$signal_patch"
+    cp "$signal_patch" "$signal_stage/.console.patch"
+    rm -rf "$signal_console"
+    mv "$signal_stage" "$signal_console"
+fi
 cp go.mod build/wasi.mod
 cp go.sum build/wasi.sum
-go mod edit -modfile=build/wasi.mod "-replace=go.mau.fi/util=$compat" "-replace=go.mau.fi/whatsmeow=$meow_console"
+go mod edit -modfile=build/wasi.mod "-replace=go.mau.fi/util=$compat" "-replace=go.mau.fi/whatsmeow=$meow_console" "-replace=go.mau.fi/libsignal=$signal_console"
 GOFIPS140=v1.0.0 GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -modfile=build/wasi.mod \
+    -gcflags='go.mau.fi/whatsmeow/...=-l' -gcflags='google.golang.org/protobuf/...=-l' \
     -trimpath -ldflags="-s -w -X main.appVersion=$CIA_VERSION" -o build/link-next.wasm ./cmd/consolelink
 if ! cmp -s build/link-next.wasm build/link.wasm || [ ! -f build/link-c/.packed ] || [ scripts/pack-link.py -nt build/link-c/.packed ]; then
     rm -rf build/link-c-next
@@ -76,6 +89,15 @@ for ext in c h; do
     cmp -s "$sqlite/sqlite3-binding.$ext" "build/sqlite3/sqlite3-binding.$ext" || cp "$sqlite/sqlite3-binding.$ext" "build/sqlite3/sqlite3-binding.$ext"
 done
 image=${SDK_IMAGE:-devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5}
+webp="$tools/libwebp-1.6.0"
+if [ ! -f "$webp/configure" ]; then
+    if [ ! -f "$webp.tar.gz" ]; then
+        curl -fsSL https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz -o "$webp.tar.gz.next"
+        mv "$webp.tar.gz.next" "$webp.tar.gz"
+    fi
+    printf '%s  %s\n' e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564 "$webp.tar.gz" | sha256sum -c -
+    tar -xzf "$webp.tar.gz" -C "$tools"
+fi
 if [ "${DOCKER_SUDO:-0}" = 1 ]; then
     set -- sudo docker
 else
