@@ -477,3 +477,241 @@ func TestAnimatedStickerPreview(t *testing.T) {
 		t.Fatal("accepted truncated animation")
 	}
 }
+
+func TestStickerFavoriteRemovalSurvivesHistoryReplay(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hash := bytes.Repeat([]byte{250}, 32)
+	sticker := &waE2E.StickerMessage{
+		FileSHA256: hash, DirectPath: new("/sticker.enc"),
+		MediaKey: bytes.Repeat([]byte{2}, 32),
+	}
+	if err := storeFavorite(ctx, s, db, sticker, true, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	found, err := FavoriteSticker(ctx, s, 0)
+	if err != nil || !proto.Equal(found, sticker) {
+		t.Fatalf("history favorite = %v, err = %v", found, err)
+	}
+	index := base64.RawURLEncoding.EncodeToString(hash)
+	if err := applyStickerFavorite(ctx, s, index, &waSyncAction.StickerAction{IsFavorite: new(false)}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeFavorite(ctx, s, db, sticker, true, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := FavoriteSticker(ctx, s, 0); err != sql.ErrNoRows {
+		t.Fatalf("removed favorite reappeared: %v, err = %v", found, err)
+	}
+	if err := applyStickerFavorite(ctx, s, index, &waSyncAction.StickerAction{
+		IsFavorite: new(true), DirectPath: sticker.DirectPath, MediaKey: sticker.MediaKey,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := FavoriteSticker(ctx, s, 0); err != nil || !proto.Equal(found, sticker) {
+		t.Fatalf("favorite added on phone = %v, err = %v", found, err)
+	}
+}
+
+func TestFavoriteStickersKeepCatalogOrder(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := &waE2E.StickerMessage{FileSHA256: bytes.Repeat([]byte{0xff}, 32), DirectPath: new("/first"), MediaKey: bytes.Repeat([]byte{1}, 32)}
+	second := &waE2E.StickerMessage{FileSHA256: bytes.Repeat([]byte{0x01}, 32), DirectPath: new("/second"), MediaKey: bytes.Repeat([]byte{2}, 32)}
+	for _, sticker := range []*waE2E.StickerMessage{first, second} {
+		if err := storeFavorite(ctx, s, db, sticker, true, false, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for offset, want := range []*waE2E.StickerMessage{first, second} {
+		got, err := FavoriteSticker(ctx, s, offset)
+		if err != nil {
+			t.Fatalf("favorite %d: %v", offset, err)
+		}
+		if !bytes.Equal(got.GetFileSHA256(), want.GetFileSHA256()) {
+			t.Fatalf("favorite %d = %x, err = %v; want %x", offset, got.GetFileSHA256(), err, want.GetFileSHA256())
+		}
+	}
+}
+
+func TestStickerPickerCatalogFromLinkedHistory(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	account := types.NewJID("123", types.DefaultUserServer)
+	chat := types.NewJID("456", types.DefaultUserServer)
+	s := inbox.Store{DB: db, Account: account.String()}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(&store.Device{ID: &account}, nil)
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	dispatch := client.DangerousInternals().DispatchEvent
+	meta := func(id byte, stamp int64) *waHistorySync.StickerMetadata {
+		return &waHistorySync.StickerMetadata{FileSHA256: bytes.Repeat([]byte{id}, 32),
+			MediaKey: bytes.Repeat([]byte{1}, 32), DirectPath: new("/sticker.enc"), LastStickerSentTS: &stamp}
+	}
+	favorite, recent, second, third := meta(1, 20), meta(2, 10), meta(3, 30), meta(4, 40)
+	notification := &waE2E.HistorySyncNotification{}
+	if failed := dispatch(&events.HistorySync{Notification: notification, Data: &waHistorySync.HistorySync{
+		FavoriteStickers: []*waHistorySync.StickerMetadata{favorite, second},
+		RecentStickers:   []*waHistorySync.StickerMetadata{favorite, recent},
+	}}); failed {
+		t.Fatal("sticker batch did not import")
+	}
+	if failed := dispatch(&events.HistorySync{Notification: notification, Data: &waHistorySync.HistorySync{
+		FavoriteStickers: []*waHistorySync.StickerMetadata{third},
+	}}); failed {
+		t.Fatal("second sticker batch did not import")
+	}
+	for i, want := range []*waHistorySync.StickerMetadata{favorite, second, third} {
+		got, err := FavoriteSticker(ctx, s, i)
+		if err != nil || !bytes.Equal(got.GetFileSHA256(), want.GetFileSHA256()) {
+			t.Fatalf("favorite %d lost its position between batches: %v", i, err)
+		}
+	}
+	original := &waE2E.StickerMessage{FileSHA256: recent.FileSHA256, MediaKey: recent.MediaKey,
+		DirectPath: new("/chat-sticker.enc")}
+	if failed := dispatch(&events.Message{Info: types.MessageInfo{ID: "chat-sticker", Timestamp: time.Now(),
+		MessageSource: types.MessageSource{Chat: chat, IsFromMe: true}}, Message: &waE2E.Message{StickerMessage: original}}); failed {
+		t.Fatal("chat sticker did not import")
+	}
+	if _, err := db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS
+	(SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100)
+INSERT INTO ui_messages(account,jid,id,sender,body,stamp,outgoing)
+SELECT ?,?,'text-' || n,'Test','Newer text',?+n,0 FROM seq`,
+		s.Account, chat.String(), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	favorites, recents, fromChat, err := StickerCounts(ctx, s, chat.String())
+	if err != nil || favorites != 3 || recents != 2 || fromChat != 1 {
+		t.Fatalf("sticker catalog counts: %d favorites, %d recent, %d chat, err %v", favorites, recents, fromChat, err)
+	}
+	loaded, err := RecentSticker(ctx, s, 0)
+	if err != nil || !bytes.Equal(loaded.GetFileSHA256(), recent.GetFileSHA256()) || loaded.GetDirectPath() != original.GetDirectPath() {
+		t.Fatalf("newly sent sticker did not move to the front of recents: %v", err)
+	}
+	loaded, err = RecentSticker(ctx, s, 1)
+	if err != nil || !bytes.Equal(loaded.GetFileSHA256(), favorite.GetFileSHA256()) {
+		t.Fatalf("favorite missing from recents: %v", err)
+	}
+	loaded, _, err = ConversationSticker(ctx, s, chat.String(), 0)
+	if err != nil || !proto.Equal(loaded, original) {
+		t.Fatalf("could not reuse a sticker from the conversation: %v", err)
+	}
+	loaded, source := FindStickerMessage(ctx, s, recent.FileSHA256)
+	if source.JID != chat.String() || source.ID != "chat-sticker" || !proto.Equal(loaded, original) {
+		t.Fatalf("could not find the message for the catalog sticker: %+v", source)
+	}
+	if loaded, _ := FindStickerMessage(ctx, s, favorite.FileSHA256); loaded != nil {
+		t.Fatal("matched a catalog sticker with no message copy")
+	}
+	sound := &waE2E.AudioMessage{DirectPath: new("/audio.enc"), Mimetype: new("audio/ogg; codecs=opus")}
+	incoming := &waE2E.StickerMessage{FileSHA256: third.FileSHA256, MediaKey: third.MediaKey,
+		DirectPath: new("/incoming.enc"), Audio: &waE2E.StickerMessage_AudioMessage{AudioMessage: sound}}
+	if failed := dispatch(&events.Message{Info: types.MessageInfo{ID: "incoming-sticker", Timestamp: time.Now().Add(time.Second),
+		MessageSource: types.MessageSource{Chat: chat}}, Message: &waE2E.Message{StickerMessage: incoming}}); failed {
+		t.Fatal("received sticker did not import")
+	}
+	if hash, _, err := RecentStickerHead(ctx, s); err != nil || !bytes.Equal(hash[:], third.FileSHA256) {
+		t.Fatalf("received sticker did not become most recent: %v", err)
+	}
+	if source := FindStickerAudio(ctx, s, third.FileSHA256); !proto.Equal(source.GetAudioMessage(), sound) {
+		t.Fatal("could not recover the received sticker's audio using its file hash")
+	}
+	if _, err := SaveFavoriteFromMessage(ctx, s, inbox.MediaKey{JID: chat.String(), ID: "incoming-sticker"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FavoriteSticker(ctx, s, 2); err != nil || !proto.Equal(got.GetAudioMessage(), sound) {
+		t.Fatalf("favoriting an existing sticker lost its audio or position: %v", err)
+	}
+}
+
+func TestRevokedMessagesStayRemovedAfterSync(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	account := types.NewJID("123", types.DefaultUserServer)
+	chat := types.NewJID("456", types.DefaultUserServer)
+	s := inbox.Store{DB: db, Account: account.String()}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(&store.Device{ID: &account}, nil)
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	emit := func(event any) {
+		t.Helper()
+		if client.DangerousInternals().DispatchEvent(event) {
+			t.Fatal("sync event failed")
+		}
+	}
+	now := time.Now()
+	message := &waE2E.Message{Conversation: new("original")}
+	revoke := func(id string) *waE2E.Message {
+		return &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: &waCommon.MessageKey{ID: &id},
+		}}
+	}
+	live := func(id string, body *waE2E.Message) {
+		emit(&events.Message{Info: types.MessageInfo{ID: id, Timestamp: now, MessageSource: types.MessageSource{Chat: chat}}, Message: body})
+	}
+	live("live-deletion", message)
+	live("live-notice", revoke("live-deletion"))
+	item := func(id string, stamp time.Time, body *waE2E.Message) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{RemoteJID: new(chat.String()), ID: &id, FromMe: new(false)},
+			MessageTimestamp: new(uint64(stamp.Unix())), Message: body,
+		}}
+	}
+	stub := item("stub-deletion", now, nil)
+	stub.Message.MessageStubType = waWeb.WebMessageInfo_REVOKE.Enum()
+	batch := &events.HistorySync{Data: &waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{{
+		ID: new(chat.String()), Messages: []*waHistorySync.HistorySyncMsg{
+			item("old-notice", now, revoke("protocol-deletion")), stub,
+			item("stub-deletion", now.Add(-time.Minute), message), item("live-deletion", now.Add(-time.Minute), message),
+			item("protocol-deletion", now.Add(-time.Minute), message), item("keep", now, message),
+		},
+	}}}}
+	emit(batch)
+	emit(batch)
+	messages, err := s.Messages(ctx, chat.String(), 0)
+	if err != nil || len(messages) != 1 || messages[0].ID != "keep" {
+		t.Fatalf("history revived deleted messages or stored notices: %+v, err %v", messages, err)
+	}
+}
