@@ -31,9 +31,21 @@ Run `make cia` to also build `build/whats3ds.cia`.
 
 To disconnect, open **⋮ → Settings → Unlink device**.
 
+## Attachments
+
+Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages. Sent and received stickers show up in Recent. Use the left arrow on a sticker message to star the message and add the sticker to Favorites; favorite sticker files are saved under `/3ds/whats3ds/stickers/favorites`. Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated stickers play while selected, and stickers with sound keep their audio when sent again.
+
+Tap the camera icon to open the viewfinder. Choose the front or rear camera, then tap **Take photo** or press **A**. Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
+
+Press **R** to play or pause audio from a visible voice message or sticker. Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
+
 ## Updates
 
-Whats3DS checks GitHub for updates when you open your chats. Settings shows the installed version and an **Update** button when a new release is available. Tap it to download and install the update, then reopen Whats3DS. If the console can't install the CIA from the app, you can install `/3ds/whats3ds/update.cia` with FBI.
+Whats3DS checks GitHub for updates before linking your phone or opening your chats. If a new release is available, choose **Update** to download and install it or **Skip** to keep going. You can also update later from Settings. Reopen Whats3DS after installing. If the console can't install the CIA from the app, use FBI to install `/3ds/whats3ds/update.cia`.
+
+## A few limits
+
+This is an unofficial linked-device client, so changes to WhatsApp Web can affect linking and media. The original 3DS has a tight memory budget: a large photo or a complex sticker may not load, and some animated stickers may only show their first frame. WhatsApp can also expire or revoke media links before the console gets a chance to download them.
 
 ## Disclosure
 
