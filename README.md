@@ -1,5 +1,7 @@
 # Whats3DS
 
+[![Universal-DB](https://img.shields.io/badge/Universal--DB-Available-4c923e)](https://db.universal-team.net/3ds/whats3ds)
+
 A small, unofficial WhatsApp Web client for the original Nintendo 3DS and 3DS XL.
 
 Thanks to [devkitPro](https://github.com/devkitPro) and [Whatsmeow](https://github.com/tulir/whatsmeow) for doing all the hard work so I didn't have to.
@@ -9,6 +11,18 @@ Thanks to [devkitPro](https://github.com/devkitPro) and [Whatsmeow](https://gith
 > Contact names and profile photos have been blurred and pixelated for privacy.
 
 ## Install
+
+### Universal-Updater
+
+Whats3DS is now available on [Universal-DB](https://db.universal-team.net/3ds/whats3ds), so you can install it directly from Universal-Updater.
+
+1. Open Universal-Updater on your 3DS.
+2. Search for `Whats3DS`.
+3. Pick the CIA or 3DSX version and install it.
+
+You can get future updates through Universal-Updater too.
+
+### FBI / 3DSL
 
 To install or update from the HOME Menu on a console with custom firmware and FBI, open **FBI → Remote Install → Scan QR Code** and scan the code below.
 
@@ -20,28 +34,60 @@ This QR code always installs the latest stable release.
 
 ### Homebrew Launcher
 
-1. Download `whats3ds.3dsx` from **Releases** on GitHub.
+1. Download [whats3ds.3dsx](https://github.com/KaykCaputo/Whats3DS/releases/latest/download/whats3ds.3dsx).
 2. Copy it to `/3ds/Whats3DS/Whats3DS.3dsx` on your SD card and open it from the Homebrew Launcher.
 
-In either version, open **WhatsApp → Linked devices → Link a device** on your phone and scan the pairing QR shown in the app.
+### Linking your phone
 
-To build locally, run `make build` with Go 1.26 and Docker. The file is saved to `build/whats3ds.3dsx`. Run `make run` to launch it in Azahar.
-
-Run `make cia` to also build `build/whats3ds.cia`.
+Open **WhatsApp → Linked devices → Link a device** on your phone and scan the pairing QR shown in Whats3DS.
 
 To disconnect, open **⋮ → Settings → Unlink device**.
 
 ## Attachments
 
-Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages. Sent and received stickers show up in Recent. Use the left arrow on a sticker message to star the message and add the sticker to Favorites; favorite sticker files are saved under `/3ds/whats3ds/stickers/favorites`. Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated stickers play while selected, and stickers with sound keep their audio when sent again.
+Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages.
 
-Tap the camera icon to open the viewfinder. Choose the front or rear camera, then tap **Take photo** or press **A**. Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
+Sent and received stickers show up in Recent. Use the left arrow on a sticker message to star the message and add the sticker to Favorites. Favorite sticker files are saved under `/3ds/whats3ds/stickers/favorites`.
 
-Press **R** to play or pause audio from a visible voice message or sticker. Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
+Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated stickers play while selected, and stickers with sound keep their audio when sent again.
+
+Tap the camera icon to open the viewfinder. Choose the front or rear camera, then tap **Take photo** or press **A**. You can take a picture and send it without leaving the app.
+
+Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
+
+Press **R** to play or pause audio from a visible voice message or sticker. Press **Y** to open a visible photo.
+
+In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
 
 ## Updates
 
-Whats3DS checks GitHub for updates before linking your phone or opening your chats. If a new release is available, choose **Update** to download and install it or **Skip** to keep going. You can also update later from Settings. Reopen Whats3DS after installing. If the console can't install the CIA from the app, use FBI to install `/3ds/whats3ds/update.cia`.
+Whats3DS checks GitHub for updates before linking your phone or opening your chats.
+
+If a new release is available, choose **Update** to download and install it or **Skip** to keep going. You can also update later from Settings or through Universal-Updater.
+
+Reopen Whats3DS after installing. If the console can't install the CIA from the app, use FBI to install `/3ds/whats3ds/update.cia`.
+
+## Building from source
+
+To build locally, run `make build` with Go 1.26 and Docker. The file is saved to `build/whats3ds.3dsx`.
+
+Run `make run` to launch it in Azahar.
+
+Run `make cia` to also build `build/whats3ds.cia`.
+
+## Privacy and security
+
+Everything runs on the 3DS itself. Whats3DS uses Whatsmeow to connect directly to WhatsApp as a linked device, with end-to-end encryption for messages. There's no server of mine sitting between your console and WhatsApp.
+
+Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
+
+The source code is here if you want to see how it all works.
+
+## Bugs and suggestions
+
+If something breaks or there's a feature you'd like to see, open an [issue](https://github.com/KaykCaputo/Whats3DS/issues).
+
+If you're reporting a bug, please mention which 3DS model you're using and what you were doing when it happened.
 
 ## A few limits
 
