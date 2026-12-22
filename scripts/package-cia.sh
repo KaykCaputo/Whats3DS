@@ -31,8 +31,7 @@ if [ ! -x "$makerom" ] && [ -z "${MAKEROM:-}" ]; then
     mv "$stage/makerom" "$makerom"
 fi
 
-# Bannertool packs assets/home-menu-banner.png and a silent WAV into this
-# CBMD so the HOME Menu can load the title's banner before launching it.
+# Animated CGFX banner with audio, packaged for the HOME Menu.
 "$makerom" -f cia -o build/whats3ds-next.cia -target t \
     -rsf native/whats3ds.rsf -DROMFS=build/link-c/romfs \
     -elf build/whats3ds.elf -icon build/whats3ds.smdh \

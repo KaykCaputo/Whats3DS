@@ -6,7 +6,9 @@ W2C2 := build/tools/w2c2
 ARCH := -march=armv6k -mfloat-abi=hard -mtp=soft -mtune=mpcore
 FLAGS := $(ARCH) -std=gnu11 -Os -D__3DS__ -I$(SDK)/libctru/include -I$(SDK)/portlibs/3ds/include -I$(SDK)/portlibs/3ds/include/opus -I$(GEN) -I$(W2C2)/w2c2 -I$(W2C2)/wasi -Ibuild/sqlite3
 WEBP := build/tools/libwebp-1.6.0
-WEBP_LIB := $(WEBP)/src/.libs/libwebpdecoder.a
+WEBP_ALLOCATORS := --redefine-sym malloc=sticker_malloc --redefine-sym calloc=sticker_calloc --redefine-sym free=sticker_free
+WEBP_LIB := build/libstickerdecoder.a
+WEBP_RAW := $(WEBP)/src/.libs/libwebpdecoder.a
 OBJECTS := $(patsubst $(GEN)/%.c,$(OBJ)/%.o,$(wildcard $(GEN)/*.c))
 .PHONY: objects
 objects: $(OBJECTS)
@@ -26,14 +28,26 @@ $(GEN)/romfs/emoji.rgba4: assets/emoji/atlas.rgba4
 	cp $< $@
 $(GEN)/romfs/libwebp-license.txt: $(WEBP)/COPYING
 	cp $< $@
-$(WEBP_LIB): $(WEBP)/configure
+$(WEBP_LIB): $(WEBP_RAW) native/link/Makefile
+	$(SDK)/devkitARM/bin/arm-none-eabi-objcopy $(WEBP_ALLOCATORS) $< $@
+
+$(WEBP_RAW): $(WEBP)/configure
 	cd $(WEBP) && CC=$(CC) AR=$(SDK)/devkitARM/bin/arm-none-eabi-ar RANLIB=$(SDK)/devkitARM/bin/arm-none-eabi-ranlib CFLAGS="$(ARCH) -Os" ./configure --host=arm-none-eabi --disable-shared --enable-static --enable-libwebpdecoder --disable-threading --disable-neon --disable-sse2 --disable-sse4.1
 	$(MAKE) -C $(WEBP)/src/dec libwebpdecode.la
 	$(MAKE) -C $(WEBP)/src/dsp libwebpdspdecode.la
 	$(MAKE) -C $(WEBP)/src/utils libwebputilsdecode.la
 	$(MAKE) -C $(WEBP)/src libwebpdecoder.la
 
-build/whats3ds.elf: $(WEBP_LIB) native/link/Makefile $(OBJECTS) build/sqlite3/sqlite.o native/main.c native/link/host.c native/link/database.c native/link/transport.c native/link/photo.c native/link/photo_png.c native/link/sticker.c native/link/jpeg_scratch.c native/link/media_file.c native/link/attachments.c native/link/update.c native/link/sqlite_platform.c native/link/sqlite_platform.h native/link/bridge.h native/link/view.h native/link/texture.h native/link/emoji.h native/link/emoji_codes.h native/wasi_clock_io.inc native/trust.S assets/certs/DigiCert_Global_Root_G2.pem assets/certs/WhatsApp_TLS_Roots.pem assets/certs/GitHub_TLS_Roots.pem
-	$(CC) $(FLAGS) -I$(WEBP)/src -specs=3dsx.specs -Wl,--gc-sections native/main.c native/link/host.c native/link/database.c native/link/transport.c native/link/photo.c native/link/photo_png.c native/link/sticker.c native/link/jpeg_scratch.c native/link/media_file.c native/link/attachments.c native/link/update.c native/link/sqlite_platform.c native/trust.S $(OBJECTS) build/sqlite3/sqlite.o -L$(SDK)/portlibs/3ds/lib -L$(SDK)/libctru/lib -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -Wl,--wrap=jpeg_open_backing_store -ljpeg -lpng -lopusfile -lopus -logg -lz -lctru $(WEBP_LIB) -lm -o $@
+build/whats3ds.elf: $(WEBP_LIB) native/link/Makefile $(OBJECTS) build/sqlite3/sqlite.o native/main.c native/link/host.c native/link/database.c native/link/transport.c native/link/photo.c native/link/photo_png.c native/link/sticker.c native/link/webp_memory.c native/link/jpeg_scratch.c native/link/media_file.c native/link/attachments.c native/link/update.c native/link/sqlite_platform.c native/link/sqlite_platform.h native/link/bridge.h native/link/view.h native/link/texture.h native/link/emoji.h native/link/emoji_codes.h native/wasi_clock_io.inc native/trust.S assets/certs/DigiCert_Global_Root_G2.pem assets/certs/WhatsApp_TLS_Roots.pem assets/certs/GitHub_TLS_Roots.pem
+	$(CC) $(FLAGS) -I$(WEBP)/src -specs=3dsx.specs -Wl,--gc-sections native/main.c native/link/host.c native/link/database.c native/link/transport.c native/link/photo.c native/link/photo_png.c native/link/sticker.c native/link/webp_memory.c native/link/jpeg_scratch.c native/link/media_file.c native/link/attachments.c native/link/update.c native/link/sqlite_platform.c native/trust.S $(OBJECTS) build/sqlite3/sqlite.o -L$(SDK)/portlibs/3ds/lib -L$(SDK)/libctru/lib -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -Wl,--wrap=jpeg_open_backing_store -ljpeg -lpng -lopusfile -lopus -logg -lz -lctru $(WEBP_LIB) -lm -o $@
 build/sqlite3/sqlite.o: build/sqlite3/sqlite3-binding.c build/sqlite3/sqlite3-binding.h native/link/Makefile
 	$(CC) $(FLAGS) -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_WAL -DSQLITE_OS_UNIX=1 -DSQLITE_MAX_MMAP_SIZE=0 -DSQLITE_TEMP_STORE=1 -DSQLITE_UNLINK_AFTER_CLOSE -DSQLITE_ENABLE_MEMSYS5 -c $< -o $@
+
+.PHONY: test-sticker
+test-sticker:
+	cmake -S $(WEBP) -B build/webp-host -DBUILD_SHARED_LIBS=OFF
+	cmake --build build/webp-host --target webpdecoder
+	objcopy $(WEBP_ALLOCATORS) build/webp-host/libwebpdecoder.a build/webp-host/sticker.a
+	cc -I$(SDK)/libctru/include -Dmalloc=limited_malloc -c native/link/webp_memory.c -o build/webp-host/memory.o
+	cc -I$(WEBP)/src -I$(GEN) -I$(W2C2)/w2c2 -I$(W2C2)/wasi native/link/test_sticker.c native/link/sticker.c build/webp-host/memory.o build/webp-host/sticker.a -lm -o build/webp-host/test-sticker
+	build/webp-host/test-sticker

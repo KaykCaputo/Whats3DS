@@ -67,11 +67,11 @@ U32 i3_ctr12_stickerframe(wasmModuleInstance *i, U32 source, U32 length,
     config.options.scaled_width = width;
     config.options.scaled_height = height;
     config.output.colorspace = MODE_RGBA;
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA.rgba = rgba;
+    config.output.u.RGBA.stride = stride;
+    config.output.u.RGBA.size = size;
     status = WebPDecode(data, length, &config);
-    if (status == VP8_STATUS_OK) {
-        for (U32 y = 0; y < height; ++y)
-            memcpy(rgba + y * stride, config.output.u.RGBA.rgba + y * config.output.u.RGBA.stride, width * 4);
-    }
     WebPFreeDecBuffer(&config.output);
     if (status == VP8_STATUS_OK) return 1;
 
