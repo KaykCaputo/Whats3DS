@@ -49,6 +49,12 @@ Open **⋮ → Settings → Language** and tap the language name or press left o
 
 To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-language).
 
+### Keyboard
+
+Tap **Áé** on the Whats3DS keyboard to type an accented letter. Tap **Shift** for uppercase. After you pick a letter, the regular keys return.
+
+To use the console keyboard for messages and searches, tap **⋮ → Settings → Keyboard** and select **3DS system**. Your choice is saved on the SD card. **Done** returns to the chat with your draft ready to review. Tap the send arrow to send it.
+
 ## Attachments
 
 Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages.

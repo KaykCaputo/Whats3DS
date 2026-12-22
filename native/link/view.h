@@ -35,6 +35,8 @@ bool link_ui_redraw(void);
 uint32_t link_ui_visible_media(void);
 void link_ui_busy(bool busy);
 bool link_ui_editing(void);
+bool link_ui_use_system_keyboard(void);
+uint32_t link_ui_run_system_keyboard(void);
 bool link_ui_audio_shortcut(void);
 bool link_ui_scrollable(int y);
 uint32_t link_ui_input(uint32_t keys,int x,int y);

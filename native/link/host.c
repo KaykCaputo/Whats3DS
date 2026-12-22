@@ -184,6 +184,8 @@ static Thread ui_thread;
 static LightLock ui_lock;
 static LightEvent ui_start_event;
 static bool ui_stop, ui_snapshot, ui_paused;
+static bool ui_keyboard_pending;
+static uint32_t ui_keyboard_result;
 static aptHookCookie ui_apt_hook;
 static LinkView ui_view;
 static uint8_t ui_photos[VIEW_PHOTO_SIZE];
@@ -244,10 +246,16 @@ static void ui_worker(void *unused) {
         ++ui_loops;
         if (gap>ui_max_gap) ui_max_gap=gap;
         stop=ui_stop; available=ui_action==0;
-        if (!stop && ui_paused) {
+        if (!stop && (ui_paused || ui_keyboard_pending)) {
             LightLock_Unlock(&ui_lock);
             svcSleepThread(8000000ULL);
             continue;
+        }
+        bool keyboard_closed = ui_keyboard_result != 0;
+        if (keyboard_closed) {
+            deferred = ui_keyboard_result;
+            ui_keyboard_result = 0;
+            dirty = true;
         }
         bool snapshot=ui_snapshot;
         bool viewer_update=ui_viewer_pending;
@@ -283,6 +291,8 @@ static void ui_worker(void *unused) {
         touchPosition touch={0};
         if (hidKeysHeld() & KEY_TOUCH) hidTouchRead(&touch);
         uint32_t keys=hidKeysDown(), held=hidKeysHeld();
+        // A confirm/cancel press belongs to the applet, not to the chat.
+        if (keyboard_closed) keys = held = 0;
         uint32_t gesture=0;
         if (keys & KEY_START) {
             LightLock_Lock(&ui_lock); ui_exit_requested=true; LightLock_Unlock(&ui_lock);
@@ -346,12 +356,15 @@ static void ui_worker(void *unused) {
             if (action==2048) dirty=true;
             if (action && action!=2048) {
                 LightLock_Lock(&ui_lock);
+                bool launch_keyboard = action == 512 && link_ui_use_system_keyboard();
+                ui_keyboard_pending = launch_keyboard;
                 ui_action=action;
                 ++ui_issued;
                 if (action==16 || action==1024 || action==0x4000 || action==(ATTACH_ACTION|11)) link_ui_draft(ui_composed,sizeof ui_composed);
                 awaiting=(action!=512 && action!=32)?ui_issued:0;
                 ui_wait_started=awaiting?now:0;
                 LightLock_Unlock(&ui_lock);
+                if (launch_keyboard) continue;
                 awaiting_at=now;
                 dirty=true;
             }
@@ -388,6 +401,8 @@ static bool reserve_ui_worker(void) {
     LightLock_Init(&ui_lock);
     LightEvent_Init(&ui_start_event, RESET_ONESHOT);
     ui_stop=ui_snapshot=ui_exit_requested=ui_paused=false;
+    ui_keyboard_pending=false;
+    ui_keyboard_result=0;
     ui_revision=ui_drawn_revision=ui_media_mask=0;
     ui_viewer_pixels=NULL; ui_viewer_pending=false; ui_camera_pending=false;
     ui_action=ui_issued=ui_consumed=ui_snapshot_ack=0; ui_composed[0]=0;
@@ -634,7 +649,17 @@ U32 i3_ctr5_input(wasmModuleInstance *i) {
             ui_max_gap=ui_max_ack=ui_max_draw=0;
         }
         if (action) ui_consumed=ui_issued;
+        bool launch_keyboard = action == 512 && ui_keyboard_pending;
         LightLock_Unlock(&ui_lock);
+        if (launch_keyboard) {
+            // Launch on the APT thread. The worker yields ownership of the
+            // editor until return. Suspend hooks must be free to take ui_lock.
+            uint32_t result = link_ui_run_system_keyboard();
+            LightLock_Lock(&ui_lock);
+            ui_keyboard_result = result;
+            ui_keyboard_pending = false;
+            LightLock_Unlock(&ui_lock);
+        }
         if (report) link_diagnostic("Perf UI: loops=%u frames=%u gpu_busy=%u acks=%u max_gap_ms=%llu max_ack_ms=%llu max_draw_ms=%llu pending_ms=%llu\n",loops,frames,gpu_busy,acks,(unsigned long long)gap,(unsigned long long)ack,(unsigned long long)draw,(unsigned long long)waiting);
         return action;
     }

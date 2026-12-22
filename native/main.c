@@ -9,9 +9,9 @@
 #include "link/language.h"
 #include "link/texture.h"
 #include "link/emoji.h"
+#include "link/keyboard.h"
 
 enum {
-    LIMIT = 120,
     ACTIVE_CHAT = VIEW_ROWS,
     ROW_Y = 65,
     ROW_H = 43,
@@ -50,7 +50,8 @@ static const Tex3DS_SubTexture media_sub={
     .right=VIEW_MEDIA_SIDE/64.0f, .bottom=1-VIEW_MEDIA_SIDE/64.0f
 };
 static bool live_post, search_editing, search_submit;
-static bool language_error;
+static const char *settings_error;
+static bool system_keyboard;
 static bool settings_open, confirm_unlink, unlinking;
 static char search_query[LIMIT+1], search_input[LIMIT+1];
 static char composed[LIMIT+1];
@@ -66,15 +67,12 @@ static uint32_t viewer_width, viewer_height;
 static bool viewer_update, viewer_ready, viewer_failed;
 static const uint16_t *camera_pixels;
 static uint32_t camera_width, camera_height;
-static bool editing, shift, symbols;
+static bool editing, shift;
+static KeyboardPage keyboard_page;
 static unsigned text_page;
 static bool text_more;
 static C2D_TextBuf textbuf, measurebuf;
 static u32 background, surface, ink, muted, accent, tint, white;
-static const char *letters[] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
-static const char *upper[] = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
-static const char *punct[] = {"1234567890", "@#$%&*-+=", "!?.,:/;"};
-
 static void box(int x, int y, int w, int h, u32 color) {
     C2D_DrawRectSolid(x, y, 0, w, h, color);
 }
@@ -439,10 +437,6 @@ static void top_screen(void) {
     status_bar(live_busy ? "Loading..." : status, live.online ? accent : muted);
 }
 
-static const char *row_keys(int row) {
-    return symbols ? punct[row] : shift ? upper[row] : letters[row];
-}
-
 static void button(int x, int y, int w, const char *s, bool primary) {
     rounded(x + 1, y + 2, w - 2, KEY_H - 4, 5, primary ? accent : surface);
     centered(x, y + 11, w, s, primary ? background : ink, .53f);
@@ -680,23 +674,27 @@ static void lower_screen(void) {
         box(0, 0, 320, 36, surface);
         bounded_label(12, 6, 66, tr("Back"), muted, .53f);
         centered(78, 4, 164, tr("Settings"), ink, .68f);
-        rounded(10, 40, 300, 45, 10, tint);
-        bounded_label(20, 51, 83, tr("Language"), ink, .52f);
-        label(109, 51, "<", ink, .52f);
-        centered(122, 51, 160, language_name(), ink, .52f);
-        label(287, 51, ">", ink, .52f);
-        rounded(10, 90, 300, 87, 12, surface);
+        rounded(10, 39, 300, 36, 9, tint);
+        bounded_label(20, 47, 83, tr("Language"), ink, .52f);
+        label(109, 47, "<", ink, .52f);
+        centered(122, 47, 160, language_name(), ink, .52f);
+        label(287, 47, ">", ink, .52f);
+        rounded(10, 79, 300, 36, 9, tint);
+        bounded_label(20, 87, 83, tr("Keyboard"), ink, .52f);
+        label(109, 87, "<", ink, .52f);
+        centered(122, 87, 160, system_keyboard ? tr("3DS system") : "Whats3DS", ink, .52f);
+        label(287, 87, ">", ink, .52f);
         const char *prompt = confirm_unlink ? tr("Remove this device from WhatsApp?") :
-            language_error ? tr("Could not save language") : tr("Linked device");
-        bounded_label(22, 97, 276, prompt, ink, .52f);
+            settings_error ? settings_error : tr("Linked device");
+        bounded_label(16, 117, 288, prompt, ink, .49f);
         if (unlinking) {
-            bounded_label(23, 130, 274, tr("Unlinking device..."), muted, .50f);
+            bounded_label(16, 147, 288, tr("Unlinking device..."), muted, .50f);
         } else {
-            rounded(22, 128, 154, 44, 10, C2D_Color32(115,49,56,255));
-            centered(22, 138, 154, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .56f);
+            rounded(10, 139, 174, 38, 9, C2D_Color32(115,49,56,255));
+            centered(10, 147, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .54f);
             if (confirm_unlink) {
-                rounded(182, 128, 105, 44, 10, background);
-                centered(182, 138, 105, tr("Cancel"), ink, .56f);
+                rounded(190, 139, 120, 38, 9, surface);
+                centered(190, 147, 120, tr("Cancel"), ink, .54f);
             }
         }
         char version[150];
@@ -830,17 +828,20 @@ static void lower_screen(void) {
           search_editing ? tr("Find") :
           tr("Send"), background, .58f);
     for (int r = 0; r < 3; ++r) {
-        const char *keys = row_keys(r);
-        int len = (int)strlen(keys), left = (320 - 32 * len) / 2;
-        for (int c = 0; c < len; ++c) {
-            char key[] = {keys[c], 0};
-            button(left + c * 32, KEYBOARD_Y + r * KEY_H, 32, key, false);
+        const char *const *keys = keyboard_row(keyboard_page, shift, r);
+        int left = keyboard_left(keys);
+        for (int c = 0; c < KEY_COLUMNS && keys[c]; ++c) {
+            int x = left + c * 32, y = KEYBOARD_Y + r * KEY_H;
+            rounded(x + 1, y + 2, 30, KEY_H - 4, 5, surface);
+            // Keep the accent marks distinct on the 320-pixel display.
+            centered(x, y + 7, 32, keys[c], ink, .84f);
         }
     }
     int y = KEYBOARD_Y + 3 * KEY_H;
-    button(0, y, 52, symbols ? "ABC" : "123", false);
-    button(52, y, 54, tr("Shift"), shift && !symbols);
-    button(106, y, 105, tr("Space"), false);
+    button(0, y, 46, keyboard_page == SYMBOLS ? "ABC" : "123", false);
+    button(46, y, 49, tr("Shift"), shift && keyboard_page != SYMBOLS);
+    button(95, y, 45, keyboard_page == ACCENTS ? "ABC" : "Áé", keyboard_page == ACCENTS);
+    button(140, y, 71, tr("Space"), false);
     button(211, y, 53, tr("Del"), false);
     button(264, y, 56, tr("Done"), true);
 }
@@ -850,13 +851,10 @@ static char *input_text(void) {
     return active_chat.draft;
 }
 
-static void append(char key) {
-    char *draft = input_text();
-    size_t len = strlen(draft);
-    if (len < LIMIT) {
-        draft[len] = key;
-        draft[len + 1] = 0;
+static void append(const char *key) {
+    if (keyboard_append(input_text(), key)) {
         shift = false;
+        if (keyboard_page == ACCENTS) keyboard_page = LETTERS;
     }
 }
 
@@ -875,7 +873,56 @@ static void post(void) {
 
 static void open_keyboard(void) {
     editing = true;
-    shift = symbols = false;
+    shift = false;
+    keyboard_page = LETTERS;
+}
+
+static uint32_t finish_keyboard(void) {
+    editing = false;
+    if (search_editing) {
+        search_editing = false;
+        if (!search_submit) return 0x8000;
+        memcpy(search_query, search_input, sizeof search_query);
+        memcpy(composed, search_query, sizeof composed);
+        return 0x4000;
+    }
+    memcpy(composed, active_chat.draft, sizeof composed);
+    return live_post ? 16 : 1024;
+}
+
+bool link_ui_use_system_keyboard(void) { return system_keyboard; }
+
+// The applet counts UTF-16 units, but the draft and search buffers hold UTF-8.
+static SwkbdCallbackResult check_input_size(void *user, const char **message,
+                                           const char *text, size_t length) {
+    (void)user;
+    (void)length;
+    if (strlen(text) <= LIMIT) return SWKBD_CALLBACK_OK;
+    *message = tr("Text too long. Please shorten it.");
+    return SWKBD_CALLBACK_CONTINUE;
+}
+
+uint32_t link_ui_run_system_keyboard(void) {
+    SwkbdState keyboard;
+    char result[4 * LIMIT + 1] = {0};
+    swkbdInit(&keyboard, SWKBD_TYPE_NORMAL, 2, LIMIT);
+    swkbdSetValidation(&keyboard, SWKBD_ANYTHING, SWKBD_FILTER_CALLBACK, 0);
+    swkbdSetFilterCallback(&keyboard, check_input_size, NULL);
+    swkbdSetInitialText(&keyboard, input_text());
+    swkbdSetHintText(&keyboard, search_editing ? tr("Name or phone number") : tr("Message"));
+    swkbdSetButton(&keyboard, SWKBD_BUTTON_LEFT, tr("Cancel"), false);
+    swkbdSetButton(&keyboard, SWKBD_BUTTON_RIGHT, search_editing ? tr("Find") : tr("Done"), true);
+    SwkbdButton button = swkbdInputText(&keyboard, result, sizeof result);
+    live_post = search_submit = false;
+    if (button == SWKBD_BUTTON_CONFIRM) {
+        if (strlen(result) > LIMIT) return 2048;
+        strcpy(input_text(), result);
+        search_submit = search_editing;
+    } else if (button == SWKBD_BUTTON_NONE && swkbdGetResult(&keyboard) < 0) {
+        // Keep the local editor open when the applet couldn't start.
+        return 2048;
+    }
+    return finish_keyboard();
 }
 
 static void tap(int x, int y) {
@@ -887,17 +934,20 @@ static void tap(int x, int y) {
         return;
     int row = (y - KEYBOARD_Y) / KEY_H;
     if (row < 3) {
-        const char *keys = row_keys(row);
-        int len = (int)strlen(keys), left = (320 - 32 * len) / 2;
-        if (x >= left && x < left + 32 * len)
+        const char *const *keys = keyboard_row(keyboard_page, shift, row);
+        int left = keyboard_left(keys);
+        if (x >= left && x < 320 - left)
             append(keys[(x - left) / 32]);
-    } else if (x < 52)
-        symbols = !symbols;
-    else if (x < 106) {
-        symbols = false;
+    } else if (x < 46) {
+        keyboard_page = keyboard_page == SYMBOLS ? LETTERS : SYMBOLS;
+        shift = false;
+    } else if (x < 95) {
+        if (keyboard_page == SYMBOLS) keyboard_page = LETTERS;
         shift = !shift;
+    } else if (x < 140) {
+        keyboard_page = keyboard_page == ACCENTS ? LETTERS : ACCENTS;
     } else if (x < 211)
-        append(' ');
+        append(" ");
     else if (x < 264) {
         emoji_backspace(input_text());
     } else {
@@ -933,7 +983,9 @@ bool link_ui_prepare(void) {
     accent=C2D_Color32(111,222,173,255); tint=C2D_Color32(32,91,77,255);
     ui_open=true; editing=false; live_post=false;
     text_page=0; text_more=false;
-    language_error=settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
+    system_keyboard=keyboard_load_system();
+    settings_error=NULL;
+    settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
     search_query[0]=search_input[0]=0; composed[0]=0; live_busy=false; photos_pending=false;
     return true;
 }
@@ -993,16 +1045,24 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
             else settings_open=false;
             return 2048;
         }
-        bool language_tap = (keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= 40 && y < 85;
+        bool language_tap = (keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= 39 && y < 75;
         if (!unlinking && !confirm_unlink && (language_tap || (keys & (KEY_LEFT | KEY_RIGHT)))) {
             bool previous = language_tap ? x >= 100 && x < 140 : (keys & KEY_LEFT) != 0;
-            language_error = !language_step(previous ? -1 : 1);
+            settings_error = language_step(previous ? -1 : 1) ? NULL : tr("Could not save language");
+            return 2048;
+        }
+        if (!unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
+            x >= 10 && x < 310 && y >= 79 && y < 115) {
+            if (keyboard_save_system(!system_keyboard)) {
+                system_keyboard = !system_keyboard;
+                settings_error = NULL;
+            } else settings_error = tr("Could not save keyboard");
             return 2048;
         }
         if (live.can_update && !unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
             x>=222 && y>=187 && y<227) return 0x200000;
-        if (!unlinking && (keys & KEY_TOUCH) && y>=128 && y<172) {
-            if (x>=22 && x<176) {
+        if (!unlinking && (keys & KEY_TOUCH) && y>=139 && y<177) {
+            if (x>=10 && x<184) {
                 if (confirm_unlink) {
                     confirm_unlink=false;
                     unlinking=true;
@@ -1011,7 +1071,7 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
                 confirm_unlink=true;
                 return 2048;
             }
-            if (confirm_unlink && x>=182 && x<287) {
+            if (confirm_unlink && x>=190 && x<310) {
                 confirm_unlink=false;
                 return 2048;
             }
@@ -1023,17 +1083,7 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         if (keys & KEY_B) editing=false;
         else if (keys & KEY_TOUCH) tap(x,y);
         else if (keys & KEY_A) post();
-        if (!editing) {
-            if (search_editing) {
-                search_editing=false;
-                if (!search_submit) return 0x8000;
-                memcpy(search_query, search_input, sizeof search_query);
-                memcpy(composed, search_query, sizeof composed);
-                return 0x4000;
-            }
-            memcpy(composed,active_chat.draft,sizeof composed);
-            return live_post ? 16 : 1024;
-        }
+        if (!editing) return finish_keyboard();
         return keys ? 2048 : 0;
     }
     if ((keys & KEY_TOUCH) && y<32 && x>=282) {
