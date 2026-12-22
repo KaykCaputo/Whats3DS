@@ -49,3 +49,14 @@ func TestStickerGallerySnapshot(t *testing.T) {
 		t.Fatal("gallery overwrote the active chat avatar")
 	}
 }
+
+func TestSnapshotQuoteFields(t *testing.T) {
+	packet := (View{Messages: []ViewMessage{{Sender: "Sam", QuoteAuthor: "Maya", QuoteText: "Which\none?", Body: "that one", Stamp: "10:00"}, {QuoteSelf: true}}}).Encode()
+	const author = 5 + ViewRows*(121+121+6+2) + ViewBodyBytes + ViewSender
+	const excerpt = author + ViewSender
+	const self = excerpt + ViewQuote
+	const stride = ViewBodyBytes + 2*ViewSender + ViewQuote + 8
+	if len(packet) != 6266 || string(packet[author:author+5]) != "Maya\x00" || string(packet[excerpt:excerpt+11]) != "Which one?\x00" || packet[self] != 0 || string(packet[self+1:self+6]) != "10:00" || packet[self+stride] != 1 {
+		t.Fatal("quote fields do not match the native message layout")
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -97,7 +98,7 @@ func revokedMessageID(message *waE2E.Message) string {
 	return ""
 }
 
-func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message, live bool) error {
+func save(ctx context.Context, s inbox.Store, q inbox.Execer, device *store.Device, e *events.Message, live bool) error {
 	if e == nil || !supported(e.Info.Chat) {
 		return nil
 	}
@@ -118,7 +119,7 @@ func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message,
 			return err
 		}
 	}
-	if err := s.Save(ctx, q, inboxMessage(j, e), live); err != nil {
+	if err := s.Save(ctx, q, inboxMessage(j, device, e), live); err != nil {
 		return err
 	}
 	if err := captureMedia(ctx, s, q, e, false); err != nil {
@@ -130,7 +131,7 @@ func save(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message,
 	return nil
 }
 
-func inboxMessage(jid string, e *events.Message) inbox.Message {
+func inboxMessage(jid string, device *store.Device, e *events.Message) inbox.Message {
 	sender := e.Info.PushName
 	if sender == "" {
 		sender = e.Info.Sender.User
@@ -139,7 +140,30 @@ func inboxMessage(jid string, e *events.Message) inbox.Message {
 	if e.Info.IsGroup && supported(e.Info.Sender) {
 		senderJID = e.Info.Sender.ToNonAD().String()
 	}
-	return inbox.Message{JID: jid, ID: e.Info.ID, Sender: sender, SenderJID: senderJID, Body: messageBody(e), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}
+	m := inbox.Message{JID: jid, ID: e.Info.ID, Sender: sender, SenderJID: senderJID, Body: messageBody(e), Stamp: e.Info.Timestamp.Unix(), Outgoing: e.Info.IsFromMe}
+	if isViewOnce(e) {
+		return m
+	}
+	info := e.Message.GetExtendedTextMessage().GetContextInfo()
+	quoted := info.GetQuotedMessage()
+	text := quoted.GetConversation()
+	if text == "" {
+		text = quoted.GetExtendedTextMessage().GetText()
+	}
+	if text == "" {
+		return m
+	}
+	m.QuoteText = strings.Join(strings.Fields(inbox.Limit(strings.TrimSpace(text), inbox.ViewQuote-1)), " ")
+	m.QuoteID = inbox.Limit(info.GetStanzaID(), 128)
+	if author, err := types.ParseJID(info.GetParticipant()); err == nil && supported(author) && author.Server != types.GroupServer {
+		author = author.ToNonAD()
+		if author == device.GetJID().ToNonAD() || author == device.GetLID().ToNonAD() {
+			m.QuoteJID = inbox.QuoteSelf
+		} else {
+			m.QuoteJID = inbox.Limit(author.String(), 120)
+		}
+	}
+	return m
 }
 
 func messageBody(e *events.Message) string {
@@ -183,7 +207,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				return true
 			}
 			once.Remember(e)
-			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, e, true) })
+			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, c.Store, e, true) })
 		case *events.AppState:
 			if len(e.Index) >= 2 && e.Index[0] == appstate.IndexFavoriteSticker {
 				err = applyStickerFavorite(ctx, s, e.Index[1], e.GetStickerAction(), e.GetTimestamp())
@@ -304,7 +328,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 								}
 								continue
 							}
-							message := inboxMessage(thread, event)
+							message := inboxMessage(thread, c.Store, event)
 							deleted, err := s.MessageDeleted(ctx, tx, thread, message.ID, message.Stamp)
 							if err != nil {
 								return err

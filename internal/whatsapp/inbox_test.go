@@ -715,3 +715,80 @@ CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatalf("history revived deleted messages or stored notices: %+v, err %v", messages, err)
 	}
 }
+
+func TestLiveTextRepliesSurviveReopen(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/replies.db"
+	open := func() *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	db := open()
+	// Start with the pre-reply schema, as an existing installation would.
+	if _, err := db.Exec(`
+CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
+CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT);
+CREATE TABLE ui_messages(account TEXT,jid TEXT,id TEXT,sender TEXT,sender_jid TEXT DEFAULT '',body TEXT,stamp INTEGER,outgoing INTEGER,PRIMARY KEY(account,jid,id));
+INSERT INTO whatsmeow_lid_map VALUES('999','222');
+INSERT INTO whatsmeow_contacts VALUES('123:4@s.whatsapp.net','222@s.whatsapp.net','Maya','','');`); err != nil {
+		t.Fatal(err)
+	}
+	me := types.NewJID("123", types.DefaultUserServer)
+	me.Device = 4
+	lid := types.NewJID("333", types.HiddenUserServer)
+	group := types.NewJID("456", types.GroupServer)
+	peer := types.NewJID("111", types.DefaultUserServer)
+	s := inbox.Store{DB: db, Account: me.String()}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(&store.Device{ID: &me, LID: lid}, nil)
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	deliver := func(chat types.JID, id string, info *waE2E.ContextInfo) {
+		t.Helper()
+		e := &events.Message{
+			Info:    types.MessageInfo{ID: id, Timestamp: time.Now().Truncate(time.Hour), PushName: "Sam", MessageSource: types.MessageSource{Chat: chat, Sender: peer, IsGroup: chat == group}},
+			Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: new("that one"), ContextInfo: info}},
+		}
+		if client.DangerousInternals().DispatchEvent(e) {
+			t.Fatal("reply event failed")
+		}
+	}
+	deliver(group, "a", nil)
+	deliver(group, "a", &waE2E.ContextInfo{Participant: new("999@lid"), StanzaID: new("earlier"), QuotedMessage: &waE2E.Message{Conversation: new("Which?\n" + strings.Repeat("🙂", 100))}})
+	deliver(group, "a", nil)
+	deliver(peer, "b", &waE2E.ContextInfo{Participant: new(lid.String()), QuotedMessage: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: new("Green or blue?")}}})
+	deliver(peer, "c", &waE2E.ContextInfo{Participant: new(peer.String()), QuotedMessage: &waE2E.Message{Conversation: new("Which one?")}})
+	deliver(peer, "d", &waE2E.ContextInfo{QuotedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: new("private")}}})
+	check := func() {
+		t.Helper()
+		msgs, err := s.Messages(ctx, group.String(), 0)
+		if err != nil || len(msgs) != 1 {
+			t.Fatalf("group messages = %+v, err = %v", msgs, err)
+		}
+		m := msgs[0]
+		if m.Sender != "Sam" || m.Body != "that one" || m.QuoteAuthor != "Maya" || m.QuoteID != "earlier" || m.QuoteText != "Which? "+strings.Repeat("🙂", 46) {
+			t.Fatalf("group reply = %+v", m)
+		}
+		msgs, err = s.Messages(ctx, peer.String(), 0)
+		if err != nil || len(msgs) != 3 || msgs[0].Body != "that one" || msgs[0].QuoteText != "" || msgs[1].QuoteAuthor != "Sam" || msgs[2].QuoteJID != inbox.QuoteSelf || msgs[2].QuoteText != "Green or blue?" {
+			t.Fatalf("direct replies = %+v, err = %v", msgs, err)
+		}
+	}
+	check()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.DB = open()
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}

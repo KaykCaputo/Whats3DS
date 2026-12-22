@@ -12,7 +12,7 @@ import (
 )
 
 const Schema = `CREATE TABLE IF NOT EXISTS ui_chats (account TEXT NOT NULL, jid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, avatar BLOB, avatar_checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,jid));
-CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, sender_jid TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
+CREATE TABLE IF NOT EXISTS ui_messages (account TEXT NOT NULL, jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, sender_jid TEXT NOT NULL DEFAULT '', quote_id TEXT NOT NULL DEFAULT '', quote_jid TEXT NOT NULL DEFAULT '', quote_text TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, stamp INTEGER NOT NULL, outgoing INTEGER NOT NULL, PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_messages_order ON ui_messages(account,jid,stamp DESC,id DESC);
 CREATE INDEX IF NOT EXISTS ui_messages_expiration ON ui_messages(stamp);
 CREATE TABLE IF NOT EXISTS ui_favorite_stickers (account TEXT NOT NULL, hash BLOB NOT NULL, descriptor BLOB, position INTEGER NOT NULL DEFAULT 0, action_stamp INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,hash));
@@ -56,16 +56,21 @@ type Chat struct {
 	Preview   string
 	Stamp     int64
 }
+
+// QuoteSelf identifies the linked account even after a device change.
+const QuoteSelf = "self"
+
 type Message struct {
-	JID, ID, Sender, SenderJID, Body string
-	Stamp                            int64
-	BodyRunes                        int
-	Outgoing                         bool
-	Receipt                          ReceiptState
-	Media                            Media
-	HasMedia                         bool
-	HasPreview                       bool
-	HasEmbedded                      bool
+	QuoteID, QuoteJID, QuoteText, QuoteAuthor string
+	JID, ID, Sender, SenderJID, Body          string
+	Stamp                                     int64
+	BodyRunes                                 int
+	Outgoing                                  bool
+	Receipt                                   ReceiptState
+	Media                                     Media
+	HasMedia                                  bool
+	HasPreview                                bool
+	HasEmbedded                               bool
 }
 type Execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -124,15 +129,18 @@ account,(position=0 AND action_stamp>0) DESC,(CASE WHEN position=0 THEN action_s
 (position=0),position) WHERE descriptor IS NOT NULL`); err != nil {
 		return err
 	}
-	var hasSenderJID bool
-	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_messages') WHERE name='sender_jid')`).Scan(&hasSenderJID); err != nil {
-		return err
+	for _, column := range []string{"sender_jid", "quote_id", "quote_jid", "quote_text"} {
+		var exists bool
+		if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_messages') WHERE name=?)`, column).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := s.DB.ExecContext(ctx, `ALTER TABLE ui_messages ADD COLUMN `+column+` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
 	}
-	if hasSenderJID {
-		return nil
-	}
-	_, err := s.DB.ExecContext(ctx, `ALTER TABLE ui_messages ADD COLUMN sender_jid TEXT NOT NULL DEFAULT ''`)
-	return err
+	return nil
 }
 func (s Store) Name(ctx context.Context, q Execer, jid, name string, rank int) error {
 	if jid == "" {
@@ -180,7 +188,7 @@ func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, er
 		return false, nil
 	}
 	body := strings.ReplaceAll(strings.ToValidUTF8(m.Body, "?"), "\x00", " ")
-	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing) VALUES(?,?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), m.SenderJID, body, m.Stamp, m.Outgoing)
+	result, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing,quote_id,quote_jid,quote_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, s.Account, m.JID, m.ID, Limit(m.Sender, 120), m.SenderJID, body, m.Stamp, m.Outgoing, m.QuoteID, m.QuoteJID, m.QuoteText)
 	if err != nil {
 		return false, err
 	}
@@ -188,6 +196,9 @@ func (s Store) InsertMessage(ctx context.Context, q Execer, m Message) (bool, er
 	if err == nil && n == 0 && m.SenderJID != "" {
 		// History can restore the participant ID on messages saved by older builds.
 		_, err = q.ExecContext(ctx, `UPDATE ui_messages SET sender_jid=? WHERE account=? AND jid=? AND id=? AND sender_jid=''`, m.SenderJID, s.Account, m.JID, m.ID)
+	}
+	if err == nil && n == 0 && m.QuoteText != "" {
+		_, err = q.ExecContext(ctx, `UPDATE ui_messages SET quote_id=?,quote_jid=?,quote_text=? WHERE account=? AND jid=? AND id=? AND quote_text=''`, m.QuoteID, m.QuoteJID, m.QuoteText, s.Account, m.JID, m.ID)
 	}
 	if err == nil && n == 0 && len(body) > 4096 {
 		// A fresh history copy can restore a message cut by the old storage limit.
@@ -283,21 +294,25 @@ func (s Store) chatRows(ctx context.Context, query string, args ...any) ([]Chat,
 	}
 	return out, rows.Err()
 }
-func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message, error) {
-	query := `SELECT m.id,m.sender,substr(m.body,1,?4),length(m.body),m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0),COALESCE(length(p.embedded),0)>0
-FROM ui_messages m LEFT JOIN ui_receipts r ON (r.account,r.jid,r.id)=(m.account,m.jid,m.id)
-LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)`
-	if strings.HasSuffix(jid, "@g.us") {
-		query = strings.Replace(query, "m.id,m.sender,", `m.id,
-COALESCE(NULLIF(c.full_name,''),NULLIF(a.full_name,''),NULLIF(c.first_name,''),NULLIF(a.first_name,''),
-NULLIF(n.name,''),NULLIF(an.name,''),NULLIF(c.push_name,''),NULLIF(a.push_name,''),NULLIF(m.sender,''),'Unknown sender'),`, 1)
-		query += `
+
+const senderName = `COALESCE(NULLIF(c.full_name,''),NULLIF(a.full_name,''),NULLIF(c.first_name,''),NULLIF(a.first_name,''),
+NULLIF(n.name,''),NULLIF(an.name,''),NULLIF(c.push_name,''),NULLIF(a.push_name,''),NULLIF(m.sender,''))`
+const senderJoins = `
 LEFT JOIN whatsmeow_lid_map lp ON m.sender_jid=lp.lid||'@lid' AND lp.lid=substr(m.sender_jid,1,instr(m.sender_jid,'@')-1)
 LEFT JOIN whatsmeow_lid_map pl ON m.sender_jid=pl.pn||'@s.whatsapp.net' AND pl.pn=substr(m.sender_jid,1,instr(m.sender_jid,'@')-1)
 LEFT JOIN whatsmeow_contacts c ON c.our_jid=m.account AND c.their_jid=m.sender_jid
 LEFT JOIN whatsmeow_contacts a ON a.our_jid=m.account AND a.their_jid=COALESCE(lp.pn||'@s.whatsapp.net',pl.lid||'@lid')
 LEFT JOIN ui_chats n ON n.account=m.account AND n.jid=m.sender_jid AND n.rank>=4
 LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.whatsapp.net',pl.lid||'@lid') AND an.rank>=4`
+
+func (s Store) Messages(ctx context.Context, jid string, offset int) ([]Message, error) {
+	query := `SELECT m.id,m.sender,m.quote_id,m.quote_jid,m.quote_text,substr(m.body,1,?4),length(m.body),m.stamp,m.outgoing,COALESCE(r.state,0),COALESCE(p.kind,0),p.preview IS NOT NULL,COALESCE(p.checked,0),COALESCE(length(p.embedded),0)>0
+FROM ui_messages m LEFT JOIN ui_receipts r ON (r.account,r.jid,r.id)=(m.account,m.jid,m.id)
+LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id)`
+	if strings.HasSuffix(jid, "@g.us") {
+		query = strings.Replace(query, "m.id,m.sender,", `m.id,
+COALESCE(`+senderName+`,'Unknown sender'),`, 1)
+		query += senderJoins
 	}
 	query += ` WHERE m.account=?1 AND m.jid=?2 ORDER BY m.stamp DESC,m.id DESC LIMIT 6 OFFSET ?3`
 	rows, err := s.DB.QueryContext(ctx, query, s.Account, jid, offset, ViewBodyRunes)
@@ -308,13 +323,58 @@ LEFT JOIN ui_chats an ON an.account=m.account AND an.jid=COALESCE(lp.pn||'@s.wha
 	var out []Message
 	for rows.Next() {
 		m := Message{JID: jid}
-		if err = rows.Scan(&m.ID, &m.Sender, &m.Body, &m.BodyRunes, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked, &m.HasEmbedded); err != nil {
+		if err = rows.Scan(&m.ID, &m.Sender, &m.QuoteID, &m.QuoteJID, &m.QuoteText, &m.Body, &m.BodyRunes, &m.Stamp, &m.Outgoing, &m.Receipt, &m.Media.Kind, &m.HasPreview, &m.Media.Checked, &m.HasEmbedded); err != nil {
 			return nil, err
 		}
 		m.HasMedia = m.Media.Kind != 0
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// The console shares one SQL connection. Finish reading the page before
+	// looking up authors, and only do extra work for visible replies.
+	for i := range out {
+		m := &out[i]
+		if m.QuoteText != "" {
+			if err := s.quoteAuthor(ctx, m); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s Store) quoteAuthor(ctx context.Context, m *Message) error {
+	if m.QuoteJID == QuoteSelf {
+		return nil
+	}
+	// Prefer the original row when it is still in this conversation. Otherwise
+	// the embedded participant can resolve through the same contacts as senders.
+	query := `SELECT COALESCE(o.outgoing,0),COALESCE(NULLIF(n.name,''),NULLIF(o.sender,''),'')
+ FROM (SELECT ?1 account,?2 jid) chat
+ LEFT JOIN ui_messages o ON o.account=chat.account AND o.jid=chat.jid AND o.id=?3
+ LEFT JOIN ui_chats n ON n.account=chat.account AND n.jid=chat.jid`
+	if strings.HasSuffix(m.JID, "@g.us") {
+		query = `WITH m AS (SELECT ?1 account,COALESCE(NULLIF(o.sender_jid,''),?4) sender_jid,o.sender,o.outgoing
+ FROM (SELECT 1) LEFT JOIN ui_messages o ON o.account=?1 AND o.jid=?2 AND o.id=?3)
+ SELECT COALESCE(m.outgoing,0),COALESCE(` + senderName + `,'') FROM m` + senderJoins
+	}
+	var mine bool
+	args := []any{s.Account, m.JID, m.QuoteID}
+	if strings.HasSuffix(m.JID, "@g.us") {
+		args = append(args, m.QuoteJID)
+	}
+	if err := s.DB.QueryRowContext(ctx, query, args...).Scan(&mine, &m.QuoteAuthor); err != nil {
+		return err
+	}
+	if mine {
+		m.QuoteJID = QuoteSelf
+		m.QuoteAuthor = ""
+	} else if m.QuoteAuthor == "" && strings.HasSuffix(m.QuoteJID, "@s.whatsapp.net") {
+		m.QuoteAuthor = "+" + strings.TrimSuffix(m.QuoteJID, "@s.whatsapp.net")
+	}
+	return nil
 }
 
 // MessageText loads a bounded UTF-8 window of the message currently on screen.

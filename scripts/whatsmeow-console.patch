@@ -1043,10 +1043,14 @@
  })
 --- /dev/null
 +++ b/console_history_fields.go
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,176 @@
 +package whatsmeow
 +
-+import "google.golang.org/protobuf/encoding/protowire"
++import (
++	"unicode/utf8"
++
++	"google.golang.org/protobuf/encoding/protowire"
++)
 +
 +// History is a display import. Project the wire message before handing it to
 +// protobuf so nested quoted messages and unused features cannot initialize
@@ -1066,6 +1070,9 @@
 +	historySticker
 +	historyText
 +	historyContext
++	historyReply
++	historyQuote
++	historyQuoteText
 +)
 +
 +func (fields historyFields) field(number protowire.Number) (keep bool, nested historyFields) {
@@ -1133,8 +1140,25 @@
 +			return true, historyAudio
 +		}
 +		return number <= 13 || number == 16 || number == 21, 0
-+	case historyText, historyContext:
-+		return (fields == historyText && number == 1) || (fields == historyContext && number == 3), 0
++	case historyContext:
++		return number == 3, 0
++	case historyText:
++		if number == 17 {
++			return true, historyReply
++		}
++		return number == 1, 0
++	case historyReply:
++		if number == 3 {
++			return true, historyQuote
++		}
++		return number == 1 || number == 2, 0
++	case historyQuote:
++		if number == 6 {
++			return true, historyQuoteText
++		}
++		return number == 1, 0
++	case historyQuoteText:
++		return number == 1, 0 // Never follow a second context.
 +	}
 +	return false, 0
 +}
@@ -1157,6 +1181,22 @@
 +			out = protowire.AppendBytes(protowire.AppendTag(out, number, wire), nil)
 +			continue
 +		}
++		if nested == 0 && (fields == historyQuote || fields == historyQuoteText || fields == historyReply) {
++			if wire != protowire.BytesType {
++				continue
++			}
++			_, _, tag := protowire.ConsumeTag(field)
++			value, _ := protowire.ConsumeBytes(field[tag:])
++			if len(value) > 192 {
++				end := 192
++				for end > 0 && !utf8.RuneStart(value[end]) {
++					end--
++				}
++				value = value[:end]
++			}
++			out = protowire.AppendBytes(protowire.AppendTag(out, number, wire), value)
++			continue
++		}
 +		if nested == 0 {
 +			out = append(out, field...)
 +			continue
@@ -1173,13 +1213,16 @@
 +		if err != nil {
 +			return nil, err
 +		}
++		if len(filtered) == 0 && (nested == historyReply || nested == historyQuote || nested == historyQuoteText) {
++			continue
++		}
 +		out = protowire.AppendBytes(protowire.AppendTag(out, number, wire), filtered)
 +	}
 +	return out, nil
 +}
 --- /dev/null
 +++ b/console_projected_history_test.go
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,131 @@
 +package whatsmeow
 +
 +import (
@@ -1285,6 +1328,30 @@
 +	}
 +	if !proto.Equal(entry.GetMessage(), message) {
 +		t.Fatal("history projection dropped the revocation stub or its message ID")
++	}
++}
++
++func TestConsoleHistoryTextQuote(t *testing.T) {
++	text := string(bytes.Repeat([]byte("界"), 100))
++	quote := &waE2E.ExtendedTextMessage{Text: &text, ContextInfo: &waE2E.ContextInfo{StanzaID: new("nested")}}
++	info := &waE2E.ContextInfo{Participant: new("123@lid"), StanzaID: new("original"),
++		QuotedMessage: &waE2E.Message{ExtendedTextMessage: quote}}
++	raw, err := proto.Marshal(&waE2E.ExtendedTextMessage{Text: new("reply"), ContextInfo: info})
++	if err != nil {
++		t.Fatal(err)
++	}
++	projected, err := projectHistoryMessage(raw, historyText, 8)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var reply waE2E.ExtendedTextMessage
++	if err := proto.Unmarshal(projected, &reply); err != nil {
++		t.Fatal(err)
++	}
++	got := reply.GetContextInfo()
++	q := got.GetQuotedMessage().GetExtendedTextMessage()
++	if got.GetParticipant() != "123@lid" || got.GetStanzaID() != "original" || q.GetText() != text[:192] || q.GetContextInfo() != nil {
++		t.Fatal("expected one bounded text quote")
 +	}
 +}
 --- a/appstate/decode.go

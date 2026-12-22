@@ -153,7 +153,7 @@ func sendAttachmentMessage(ctx context.Context, c *whatsmeow.Client, s inbox.Sto
 		return fmt.Errorf("send attachment: %w", err)
 	}
 	err = transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		return save(ctx, s, tx, &events.Message{
+		return save(ctx, s, tx, c.Store, &events.Message{
 			Info: types.MessageInfo{ID: res.ID, Timestamp: res.Timestamp,
 				MessageSource: types.MessageSource{Chat: target, IsFromMe: true, IsGroup: target.Server == types.GroupServer},
 				PushName:      "You"},

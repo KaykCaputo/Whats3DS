@@ -17,12 +17,13 @@ const ViewText = 120
 const ViewBodyRunes = 128
 const ViewBodyBytes = ViewBodyRunes*4 + 1
 const ViewSender = 65
+const ViewQuote = 193
 const AvatarStride = 1 + AvatarSide*AvatarSide*3
 const ViewAvatarSize = ViewRows * AvatarStride
 const MediaStride = 1 + PreviewSide*PreviewSide*4
 const ActiveAvatarOffset = ViewAvatarSize + ViewPreviewSlots*MediaStride
 const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+ViewSender+6+1) + 3*121 + 1 + 24 + 48 + 1 + 10
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+2*ViewSender+ViewQuote+6+2) + 3*121 + 1 + 24 + 48 + 1 + 10
 
 type ViewChat struct {
 	Name, Preview, Stamp string
@@ -30,12 +31,14 @@ type ViewChat struct {
 	Group, Pinned        bool
 }
 type ViewMessage struct {
-	Body, Stamp, Sender string
-	Mine                bool
-	Receipt             ReceiptState
-	MediaKind           uint8
-	PreviewSlot         uint8 // one-based, zero when no preview is loaded
-	AudioActive         bool
+	Body, Stamp, Sender    string
+	QuoteAuthor, QuoteText string
+	QuoteSelf              bool
+	Mine                   bool
+	Receipt                ReceiptState
+	MediaKind              uint8
+	PreviewSlot            uint8 // one-based, zero when no preview is loaded
+	AudioActive            bool
 }
 type View struct {
 	Chats                 []ViewChat
@@ -123,6 +126,12 @@ func (v View) Encode() []byte {
 		copy(b[at:at+ViewBodyBytes-1], Limit(body, ViewBodyBytes-1))
 		at += ViewBodyBytes
 		put(m.Sender, ViewSender)
+		put(m.QuoteAuthor, ViewSender)
+		put(m.QuoteText, ViewQuote)
+		if m.QuoteSelf {
+			b[at] = 1
+		}
+		at++
 		put(m.Stamp, 6)
 		if m.Mine {
 			b[at] = 1 | byte(m.Receipt)<<1

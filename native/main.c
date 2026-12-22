@@ -302,8 +302,12 @@ static void top_screen(void) {
             start = "";
         }
         const bool show_sender = (live.active_group & 1) && !m->mine && m->sender[0];
+        const LinkViewMessage *reply = &live.history[i];
+        const bool quoted = reply->quote_text[0] && !m->media_kind;
+        const int quote_height = quoted ? 35 : 0;
         const int media_side = sticker ? 54 : 68;
-        const int max_lines = voice_message ? 0 : has_media ? 3 : (show_sender ? 8 : 9);
+        const int max_lines = voice_message ? 0 : has_media ? 3 :
+            (show_sender ? 8 : 9) - (quoted ? 2 : 0);
         if (anchor && text_page == UINT32_MAX) {
             unsigned total = 0;
             for (const char *rest = start; *rest; ++total)
@@ -331,10 +335,26 @@ static void top_screen(void) {
             int sender_width = (int)(width(sender) * .96f) + 1;
             if (sender_width > widest) widest = sender_width;
         }
+        char author[VIEW_SENDER], excerpt[VIEW_QUOTE + 4];
+        if (quoted) {
+            snprintf(author, sizeof author, "%s", reply->quote_self ? tr("You") :
+                     reply->quote_author[0] ? reply->quote_author : tr("Unknown sender"));
+            fit_text(author, 270);
+            memcpy(excerpt, reply->quote_text, VIEW_QUOTE);
+            fit_text(excerpt, 270);
+            if (strlen(excerpt) < strlen(reply->quote_text)) {
+                fit_text(excerpt, 270 - width("..."));
+                strcat(excerpt, "...");
+            }
+            int w = (int)(width(author) * .92f) + 12;
+            if (w > widest) widest = w;
+            w = (int)(width(excerpt) * .92f) + 12;
+            if (w > widest) widest = w;
+        }
         int bubble = widest + 22;
         if (bubble < 72)
             bubble = 72;
-        int h = count * 17 + 17 + (show_sender ? 15 : 0);
+        int h = count * 17 + 17 + quote_height + (show_sender ? 15 : 0);
         if(voice_message && h<53)h=53;
         if (has_media) {
             if (bubble < media_side + 16) bubble = media_side + 16;
@@ -360,6 +380,15 @@ static void top_screen(void) {
         if (show_sender) {
             label(x + 10, text_y, sender, accent, .48f);
             text_y += 15;
+        }
+        if (quoted) {
+            u32 stripe = C2D_Color32(135, 206, 250, 255);
+            rounded(x + 6, text_y + 1, bubble - 12, 31, 4,
+                    m->mine ? C2D_Color32(26, 74, 63, 255) : background);
+            box(x + 6, text_y + 2, 3, 29, stripe);
+            label(x + 16, text_y + 1, author, stripe, .46f);
+            label(x + 16, text_y + 15, excerpt, muted, .46f);
+            text_y += quote_height;
         }
         if (has_media) {
             if (media_count < VIEW_MEDIA_SLOTS) {
@@ -1097,6 +1126,7 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
         chat->count=live.messages;
         for (int i=0;i<live.messages;i++) {
             live.history[i].body[VIEW_BODY_BYTES-1]=live.history[i].sender[VIEW_SENDER-1]=live.history[i].stamp[5]=0;
+            live.history[i].quote_author[VIEW_SENDER-1]=live.history[i].quote_text[VIEW_QUOTE-1]=0;
             memcpy(chat->history[i].text,live.history[i].body,sizeof chat->history[i].text);
             memcpy(chat->history[i].sender,live.history[i].sender,sizeof chat->history[i].sender);
             memcpy(chat->history[i].stamp,live.history[i].stamp,sizeof chat->history[i].stamp);
