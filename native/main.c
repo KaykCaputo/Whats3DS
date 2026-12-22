@@ -6,6 +6,7 @@
 #include <string.h>
 #include "link/bridge.h"
 #include "link/view.h"
+#include "link/language.h"
 #include "link/texture.h"
 #include "link/emoji.h"
 
@@ -49,6 +50,7 @@ static const Tex3DS_SubTexture media_sub={
     .right=VIEW_MEDIA_SIDE/64.0f, .bottom=1-VIEW_MEDIA_SIDE/64.0f
 };
 static bool live_post, search_editing, search_submit;
+static bool language_error;
 static bool settings_open, confirm_unlink, unlinking;
 static char search_query[LIMIT+1], search_input[LIMIT+1];
 static char composed[LIMIT+1];
@@ -193,11 +195,24 @@ static void avatar(int id, int x, int y) {
     }
 }
 
+// Scale translated controls to their touch targets.
+static void bounded_label(int x, int y, int available, const char *s, u32 color, float size) {
+    float span = width(s) * 2;
+    if (span * size > available) size = available / span;
+    label(x, y, s, color, size);
+}
+
+static void centered(int x, int y, int w, const char *s, u32 color, float size) {
+    float span = width(s) * 2;
+    if (span * size > w - 6) size = (w - 6) / span;
+    label(x + (w - (int)(span * size)) / 2, y, s, color, size);
+}
+
 static void status_bar(const char *status, u32 indicator) {
-    const char *credit = "Made By Kayk Caputo";
+    const char *credit = tr("Made By Kayk Caputo");
     const int right = 390 - (int)(width(credit) * .92f);
     char text[121];
-    snprintf(text, sizeof text, "%s", status);
+    translate_status(text, sizeof text, status);
     fit_text(text, (right - 31) / .92f);
     box(0, 222, 400, 18, surface);
     if (*text) {
@@ -223,7 +238,7 @@ static void top_screen(void) {
             float scale=sx<sy?sx:sy;
             C2D_DrawImageAt(image,(400-viewer_sub.width*scale)/2,
                            (240-viewer_sub.height*scale)/2,0,NULL,scale,scale);
-        } else label(18,104,live.status,ink,.58f);
+        } else bounded_label(18,104,364,tr(live.status),ink,.58f);
         return;
     }
     if (live.active_group & 4) {
@@ -234,13 +249,13 @@ static void top_screen(void) {
             C2D_DrawImageAt(image,(400-viewer_sub.width*scale)/2,
                            (240-viewer_sub.height*scale)/2,0,NULL,scale,scale);
         } else {
-            label(18,104,viewer_failed ? "Display memory unavailable" : live.status,ink,.65f);
+            bounded_label(18,104,364,viewer_failed ? tr("Display memory unavailable") : tr(live.status),ink,.65f);
         }
         return;
     }
     if ((live.active_group & 2) && media_ready[0] && live_media[0]) {
         box(0, 0, 400, 34, surface);
-        label(12, 4, "View-once photo", ink, .65f);
+        label(12, 4, tr("View-once photo"), ink, .65f);
         C2D_Image image = {&media_tex[0], &media_sub};
         C2D_DrawImageAt(image, 116, 43, 0, NULL, 3.5f, 3.5f);
         status_bar("B or Y to close", accent);
@@ -250,7 +265,7 @@ static void top_screen(void) {
         box(0,0,400,34,surface);
         label(12,4,"Whats3DS",accent,.8f);
         char state[121];
-        snprintf(state, sizeof state, "%s", live_busy ? "Loading chats..." : live.attachment ? "" : live.status);
+        snprintf(state, sizeof state, "%s", live_busy ? tr("Loading chats...") : live.attachment ? "" : tr(live.status));
         fit_text(state, 376 / 1.16f);
         label(12,100,state,muted,.58f);
         status_bar("", muted);
@@ -267,17 +282,19 @@ static void top_screen(void) {
     for (int i = chat->count - 1; i >= 0; --i) {
         const Message *m = &chat->history[i];
         const bool anchor = i == chat->count - 1;
-        char lines[10][VIEW_BODY_BYTES];
+        char lines[10][VIEW_BODY_BYTES + 120];
         int count = 0;
-        const char *start = m->text;
+        char localized[VIEW_BODY_BYTES + 120];
+        const char *body = media_text(m->text, localized, sizeof localized);
+        const char *start = body;
         bool has_media = m->media_kind == 1 || m->media_kind == 2;
         bool sticker = m->media_kind == 2;
         bool voice_message = m->media_kind == 3;
         int slot = (int)m->preview_slot - 1;
         bool has_preview = slot >= 0 && slot < VIEW_MEDIA_SLOTS && media_ready[slot] &&
                            live_media[slot*VIEW_MEDIA_STRIDE];
-        if (has_media && !sticker && !strncmp(start, "[Image]", 7)) {
-            start += 7;
+        if (has_media && !sticker && !strncmp(m->text, "[Image]", 7)) {
+            start = m->text + 7;
             while (*start == ' ') ++start;
         } else if (has_media && sticker) {
             start = "";
@@ -357,7 +374,7 @@ static void top_screen(void) {
                 C2D_DrawImageAt(image, left, text_y+2, 0, NULL, scale, scale);
             } else {
                 rounded(left, text_y+2, media_side, media_side, 6, background);
-                label(left+7, text_y+media_side/2-8, sticker ? "Sticker" : "Image", muted, .43f);
+                centered(left, text_y+media_side/2-8, media_side, sticker ? tr("Sticker") : tr("Image"), muted, .43f);
             }
             text_y += media_side + 6;
         }
@@ -369,7 +386,7 @@ static void top_screen(void) {
             } else {
                 C2D_DrawTriangle(x+18,text_y+8,x+18,text_y+20,x+25,text_y+14,white,white,white,0);
             }
-            label(x+38,text_y+2,m->audio_active && (live.media_flags & AUDIO_LOADING) ? "Loading audio..." : m->text,ink,.50f);
+            bounded_label(x+38,text_y+2,bubble-48,m->audio_active && (live.media_flags & AUDIO_LOADING) ? tr("Loading audio...") : body,ink,.50f);
             C2D_DrawLine(x+40,text_y+28,muted,x+bubble-14,text_y+28,muted,2,0);
             if (m->audio_active && live.audio_progress) {
                 int end = x + 40 + (bubble - 54) * live.audio_progress / 100;
@@ -399,8 +416,7 @@ static const char *row_keys(int row) {
 
 static void button(int x, int y, int w, const char *s, bool primary) {
     rounded(x + 1, y + 2, w - 2, KEY_H - 4, 5, primary ? accent : surface);
-    label(x + (w - (int)(width(s) * 1.06f)) / 2, y + 11, s,
-          primary ? background : ink, .53f);
+    centered(x, y + 11, w, s, primary ? background : ink, .53f);
 }
 
 static unsigned emoji_page, emoji_start;
@@ -413,12 +429,12 @@ enum {
 
 static void attachment_screen(void) {
     if (live.attachment==ATTACH_MENU) {
-        button(10,0,130,"Emojis",true);
-        button(144,0,130,"Stickers",false);
+        button(10,0,130,tr("Emojis"),true);
+        button(144,0,130,tr("Stickers"),false);
         C2D_DrawLine(288,14,ink,302,28,ink,2,0);
         C2D_DrawLine(302,14,ink,288,28,ink,2,0);
         if (!emoji_ready) {
-            label(12,65,"Emoji catalog unavailable",muted,.52f);
+            label(12,65,tr("Emoji catalog unavailable"),muted,.52f);
         } else {
             for (unsigned n=0;n<40;n++) {
                 unsigned offset=emoji_page*40+n;
@@ -427,9 +443,9 @@ static void attachment_screen(void) {
                 emoji_draw(id,18+(n%8)*38,50+(n/8)*27,1.25f);
             }
         }
-        if (live.status[0]) label(12,182,live.status,muted,.47f);
-        button(12,194,92,"Previous",false);
-        button(216,194,92,"Next",false);
+        if (live.status[0]) bounded_label(12,182,296,tr(live.status),muted,.47f);
+        button(12,194,92,tr("Previous"),false);
+        button(216,194,92,tr("Next"),false);
         char page[20];
         snprintf(page,sizeof page,"%u / %u",emoji_page+1,(emoji_count+39)/40);
         label(126,206,page,muted,.49f);
@@ -438,19 +454,19 @@ static void attachment_screen(void) {
     const char *title="";
     switch(live.attachment) {
     case ATTACH_FILES: case ATTACH_PREVIEW:
-        title=live.media_flags & CAMERA_PHOTO ? "Review photo" : "Choose a photo"; break;
-    case ATTACH_CAMERA: title="Camera"; break;
-    case ATTACH_STICKERS: title="Stickers"; break;
-    case ATTACH_RECORDING: title="Recording"; break;
-    case ATTACH_VOICE: title="Voice message"; break;
-    case ATTACH_SENDING: title="Sending..."; break;
+        title=live.media_flags & CAMERA_PHOTO ? tr("Review photo") : tr("Choose a photo"); break;
+    case ATTACH_CAMERA: title=tr("Camera"); break;
+    case ATTACH_STICKERS: title=tr("Stickers"); break;
+    case ATTACH_RECORDING: title=tr("Recording"); break;
+    case ATTACH_VOICE: title=tr("Voice message"); break;
+    case ATTACH_SENDING: title=tr("Sending..."); break;
     }
     if (live.attachment != ATTACH_STICKERS) label(12,8,title,ink,.70f);
     char status[121];
-    snprintf(status,sizeof status,"%s",live.status);
+    translate_status(status, sizeof status, live.status);
     fit_text(status,294);
     if (live.attachment == ATTACH_STICKERS) {
-        const char *sections[] = {"Recent", "Favorites", "SD"};
+        const char *sections[] = {tr("Recent"), tr("Favorites"), tr("SD")};
         unsigned active = (live.text_flags >> 5) & 3;
         for (unsigned i = 0; i < 3; ++i)
             button(8 + i * 103, 0, 98, sections[i], active == (i + 1) % 3);
@@ -466,34 +482,34 @@ static void attachment_screen(void) {
                 C2D_Image sticker = { &media_tex[texture], sub };
                 C2D_DrawImageAt(sticker, x + 22, y + 6, 0, NULL, 1.f, 1.f);
             } else if (live.audio_progress & (1u << slot)) {
-                label(x + 9, y + 24, "Unavailable", muted, .45f);
+                centered(x, y + 24, STICKER_CELL_W, tr("Unavailable"), muted, .45f);
             } else {
                 label(x + 34, y + 24, "...", muted, .5f);
             }
         }
         if (*status) label(12, 169, status, muted, .48f);
-        button(12, 196, 92, "Back", false);
-        if (live.text_flags & STICKER_PREVIOUS) button(114, 196, 92, "Previous", false);
-        if (live.text_flags & STICKER_NEXT) button(216, 196, 92, "Next", false);
+        button(12, 196, 92, tr("Back"), false);
+        if (live.text_flags & STICKER_PREVIOUS) button(114, 196, 92, tr("Previous"), false);
+        if (live.text_flags & STICKER_NEXT) button(216, 196, 92, tr("Next"), false);
         return;
     }
     if (live.attachment == ATTACH_CAMERA) {
         bool front = (live.media_flags & CAMERA_FRONT) != 0;
         bool ready = viewer_ready && (live.media_flags & CAMERA_READY);
-        label(12, 48, front ? "Front" : "Rear", muted, .53f);
+        label(12, 48, front ? tr("Front") : tr("Rear"), muted, .53f);
         if (*status) label(12, 78, status, muted, .48f);
-        if (ready || strcmp(status, "Starting camera..."))
-            button(88, 120, 144, ready ? "Switch camera" : "Retry", false);
-        button(12, 188, 136, "Back", false);
-        if (ready) button(172, 188, 136, "Take photo", true);
+        if (ready || strcmp(live.status, "Starting camera..."))
+            button(88, 120, 144, ready ? tr("Switch camera") : tr("Retry"), false);
+        button(12, 188, 136, tr("Back"), false);
+        if (ready) button(172, 188, 136, tr("Take photo"), true);
         return;
     }
     if (live.attachment == ATTACH_SENDING) return;
     if (live.attachment == ATTACH_PREVIEW && (live.media_flags & CAMERA_PHOTO)) {
         if (*status) label(12, 56, status, muted, .48f);
-        button(88, 120, 144, "Retake", false);
-        button(12, 188, 136, "Cancel", false);
-        button(172, 188, 136, "Send", true);
+        button(88, 120, 144, tr("Retake"), false);
+        button(12, 188, 136, tr("Cancel"), false);
+        button(172, 188, 136, tr("Send"), true);
         return;
     }
     if (live.attachment == ATTACH_FILES || live.attachment == ATTACH_PREVIEW) {
@@ -507,10 +523,10 @@ static void attachment_screen(void) {
             }
         }
         if (*status) label(12,124,status,muted,.48f);
-        button(8,145,138,"Previous",false);
-        button(182,145,128,"Next",false);
-        button(8,188,138,"Cancel",false);
-        button(182,188,128,"Send",true);
+        button(8,145,138,tr("Previous"),false);
+        button(182,145,128,tr("Next"),false);
+        button(8,188,138,tr("Cancel"),false);
+        button(182,188,128,tr("Send"),true);
         return;
     }
     if (live.attachment == ATTACH_RECORDING || live.attachment == ATTACH_VOICE) {
@@ -519,13 +535,13 @@ static void attachment_screen(void) {
         if (recording) {
             C2D_DrawCircleSolid(292, 78, 0, 6, C2D_Color32(227, 97, 96, 255));
         } else {
-            button(88, 112, 144, live.media_flags & AUDIO_PLAYING ? "Pause" : "Play", false);
+            button(88, 112, 144, live.media_flags & AUDIO_PLAYING ? tr("Pause") : tr("Play"), false);
             C2D_DrawLine(12, 168, surface, 308, 168, surface, 3, 0);
             if (live.audio_progress)
                 C2D_DrawLine(12, 168, accent, 12 + 296 * live.audio_progress / 100, 168, accent, 3, 0);
         }
-        button(12, 188, 136, "Cancel", false);
-        button(172, 188, 136, recording ? "Stop" : "Send", true);
+        button(12, 188, 136, tr("Cancel"), false);
+        button(172, 188, 136, recording ? tr("Stop") : tr("Send"), true);
     } else if (*status) {
         label(12, 57, status, muted, .48f);
     }
@@ -622,40 +638,45 @@ static uint32_t attachment_input(uint32_t keys,int x,int y) {
 static void lower_screen(void) {
     if(live.attachment){attachment_screen();return;}
     if (live.active_group & 4) {
-        label(12, 8, "Photo viewer", ink, .70f);
-        if (viewer_ready && live.status[0]) label(12, 40, live.status, muted, .47f);
+        label(12, 8, tr("Photo viewer"), ink, .70f);
+        if (viewer_ready && live.status[0]) bounded_label(12, 40, 296, tr(live.status), muted, .47f);
         rounded(10, 190, 104, 40, 10, tint);
-        label(33, 200, "Close", ink, .56f);
+        label(33, 200, tr("Close"), ink, .56f);
         if (live.media_flags & CAN_SAVE_PHOTO) {
-            button(174,190,136,"Save to SD",true);
+            button(174,190,136,tr("Save to SD"),true);
         }
         return;
     }
     if (settings_open) {
         box(0, 0, 320, 36, surface);
-        label(12, 6, "Back", muted, .53f);
-        label(114, 4, "Settings", ink, .68f);
-        rounded(10, 42, 300, 135, 12, surface);
-        label(23, 65, "Linked device", ink, .65f);
-        if (confirm_unlink && !unlinking)
-            label(23, 93, "Remove this device from WhatsApp?", muted, .51f);
+        bounded_label(12, 6, 66, tr("Back"), muted, .53f);
+        centered(78, 4, 164, tr("Settings"), ink, .68f);
+        rounded(10, 40, 300, 45, 10, tint);
+        bounded_label(20, 51, 83, tr("Language"), ink, .52f);
+        label(109, 51, "<", ink, .52f);
+        centered(122, 51, 160, language_name(), ink, .52f);
+        label(287, 51, ">", ink, .52f);
+        rounded(10, 90, 300, 87, 12, surface);
+        const char *prompt = confirm_unlink ? tr("Remove this device from WhatsApp?") :
+            language_error ? tr("Could not save language") : tr("Linked device");
+        bounded_label(22, 97, 276, prompt, ink, .52f);
         if (unlinking) {
-            label(23, 130, "Unlinking device...", muted, .50f);
+            bounded_label(23, 130, 274, tr("Unlinking device..."), muted, .50f);
         } else {
             rounded(22, 128, 154, 44, 10, C2D_Color32(115,49,56,255));
-            label(35, 138, confirm_unlink ? "Confirm unlink" : "Unlink device", ink, .56f);
+            centered(22, 138, 154, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .56f);
             if (confirm_unlink) {
                 rounded(182, 128, 105, 44, 10, background);
-                label(206, 138, "Cancel", ink, .56f);
+                centered(182, 138, 105, tr("Cancel"), ink, .56f);
             }
         }
-        char version[32];
-        snprintf(version, sizeof version, "Version %s", live.version);
-        label(12, 183, version, ink, .50f);
-        label(12, 207, live.update_status, muted, .47f);
+        char version[150];
+        snprintf(version, sizeof version, "%s %s", tr("Version"), live.version);
+        bounded_label(12, 183, 205, version, ink, .50f);
+        bounded_label(12, 207, live.can_update ? 205 : 296, tr(live.update_status), muted, .47f);
         if (live.can_update) {
             rounded(222, 187, 88, 40, 10, tint);
-            label(237, 198, "Update", ink, .55f);
+            centered(222, 198, 88, tr("Update"), ink, .55f);
         }
         return;
     }
@@ -668,22 +689,22 @@ static void lower_screen(void) {
         C2D_DrawCircleSolid(18,gy-2,0,1,ink);
         C2D_DrawCircleSolid(24,gy-2,0,1,ink);
         C2D_DrawLine(18,gy+3,ink,24,gy+3,ink,1,0);
-        label(205,bar+12,"SD",muted,.50f);
+        label(205,bar+12,tr("SD"),muted,.50f);
         rounded(237,bar+17,19,14,2,muted);
         box(242,bar+14,8,4,muted);
         C2D_DrawCircleSolid(247,gy,0,4,surface);
     }
     const char *shown = active_chat.draft;
-    const char *placeholder = "Message";
-    if (search_editing) { shown = search_input; placeholder = "Name or phone number"; }
+    const char *placeholder = tr("Message");
+    if (search_editing) { shown = search_input; placeholder = tr("Name or phone number"); }
     // Keep the insertion point visible as the line fills.
     while (width(shown) > (editing ? 222 : 157)) {
         size_t length;
         emoji_token(shown, &length);
         shown += length;
     }
-    label(editing?12:39, bar + 13, *shown ? shown : placeholder,
-          *shown ? ink : muted, .5f);
+    bounded_label(editing?12:39, bar + 13, editing?222:157, *shown ? shown : placeholder,
+                  *shown ? ink : muted, .5f);
     if (!editing) {
         box(0, 0, 320, 31, surface);
         label(10, 1, "Whats3DS", accent, .8f);
@@ -692,10 +713,10 @@ static void lower_screen(void) {
             C2D_DrawLine(130, 15, ink, 141, 15, ink, 1.5f, 0);
             C2D_DrawLine(130, 15, ink, 135, 10, ink, 1.5f, 0);
             C2D_DrawLine(130, 15, ink, 135, 20, ink, 1.5f, 0);
-            label(146, 5, "Star", ink, .46f);
+            centered(143, 5, 37, tr("Star"), ink, .46f);
         }
         rounded(190, 3, 89, 25, 11, background);
-        label(205, 5, "Search", ink, .50f);
+        centered(190, 5, 89, tr("Search"), ink, .50f);
         for (int i = 0; i < 3; ++i)
             C2D_DrawCircleSolid(300, 8+7*i, 0, 1.6f, ink);
         if (search_query[0]) {
@@ -704,19 +725,19 @@ static void lower_screen(void) {
             fit_text(query, 216);
             rounded(7, 36, 306, 23, 10, tint);
             label(15, 37, query, ink, .50f);
-            label(265, 37, "Clear", ink, .47f);
+            centered(246, 37, 67, tr("Clear"), ink, .47f);
         } else {
-            static const char *tabs[] = {"All", "Unread", "Groups"};
+            const char *tabs[] = {tr("All"), tr("Unread"), tr("Groups")};
             for (int i = 0; i < 3; ++i) {
                 int x = 7 + 76 * i;
                 rounded(x, 36, 69, 23, 11, i == live.filter ? tint : surface);
-                label(x + (69 - (int)width(tabs[i])) / 2, 39, tabs[i], ink, .5f);
+                centered(x, 39, 69, tabs[i], ink, .5f);
             }
             if (live.media_flags & AUDIO_AVAILABLE) {
-                const char *action = (live.media_flags & AUDIO_LOADING) ? "Loading" :
-                    (live.media_flags & AUDIO_PLAYING) ? "Pause" : "Play";
+                const char *action = (live.media_flags & AUDIO_LOADING) ? tr("Loading") :
+                    (live.media_flags & AUDIO_PLAYING) ? tr("Pause") : tr("Play");
                 rounded(239,36,73,23,11,tint);
-                label(246,39,action,ink,.46f);
+                centered(239,39,73,action,ink,.46f);
             }
         }
         C2D_DrawCircleSolid(292,bar+24,0,18,tint);
@@ -731,9 +752,9 @@ static void lower_screen(void) {
             C2D_DrawLine(292,bar+28,white,292,bar+34,white,1.6f,0);
         }
         if (!live.count) {
-            const char *empty = search_query[0] ? "No matching contacts" :
-                live.filter == 1 ? "No unread chats" :
-                live.filter == 2 ? "No group chats" : "No conversations";
+            const char *empty = search_query[0] ? tr("No matching contacts") :
+                live.filter == 1 ? tr("No unread chats") :
+                live.filter == 2 ? tr("No group chats") : tr("No conversations");
             label(12, ROW_Y + 10, empty, muted, .55f);
         }
         for (int id = 0; id < live.count; ++id) {
@@ -755,8 +776,9 @@ static void lower_screen(void) {
             }
             label(304 - (int)(width(c->stamp) * .88f), y + 3, c->stamp,
                   c->unread ? accent : muted, .44f);
-            char preview[LIMIT + 1];
-            memcpy(preview, c->preview, sizeof preview);
+            char preview[2 * LIMIT + 1];
+            const char *text = media_text(c->preview, preview, sizeof preview);
+            if (text != preview) snprintf(preview, sizeof preview, "%s", text);
             fit_text(preview,217);
             label(48, y + 21, preview, muted, .47f);
             if (c->unread) {
@@ -775,9 +797,9 @@ static void lower_screen(void) {
         return;
     }
     rounded(242, 5, 72, 38, 16, accent);
-    label(254, 12,
-          search_editing ? "Find" :
-          "Send", background, .58f);
+    centered(242, 12, 72,
+          search_editing ? tr("Find") :
+          tr("Send"), background, .58f);
     for (int r = 0; r < 3; ++r) {
         const char *keys = row_keys(r);
         int len = (int)strlen(keys), left = (320 - 32 * len) / 2;
@@ -788,10 +810,10 @@ static void lower_screen(void) {
     }
     int y = KEYBOARD_Y + 3 * KEY_H;
     button(0, y, 52, symbols ? "ABC" : "123", false);
-    button(52, y, 54, "Shift", shift && !symbols);
-    button(106, y, 105, "Space", false);
-    button(211, y, 53, "Del", false);
-    button(264, y, 56, "Done", true);
+    button(52, y, 54, tr("Shift"), shift && !symbols);
+    button(106, y, 105, tr("Space"), false);
+    button(211, y, 53, tr("Del"), false);
+    button(264, y, 56, tr("Done"), true);
 }
 
 static char *input_text(void) {
@@ -882,7 +904,7 @@ bool link_ui_prepare(void) {
     accent=C2D_Color32(111,222,173,255); tint=C2D_Color32(32,91,77,255);
     ui_open=true; editing=false; live_post=false;
     text_page=0; text_more=false;
-    settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
+    language_error=settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
     search_query[0]=search_input[0]=0; composed[0]=0; live_busy=false; photos_pending=false;
     return true;
 }
@@ -940,6 +962,12 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         if ((keys & KEY_B) || ((keys & KEY_TOUCH) && y<36 && x<90)) {
             if (confirm_unlink) confirm_unlink=false;
             else settings_open=false;
+            return 2048;
+        }
+        bool language_tap = (keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= 40 && y < 85;
+        if (!unlinking && !confirm_unlink && (language_tap || (keys & (KEY_LEFT | KEY_RIGHT)))) {
+            bool previous = language_tap ? x >= 100 && x < 140 : (keys & KEY_LEFT) != 0;
+            language_error = !language_step(previous ? -1 : 1);
             return 2048;
         }
         if (live.can_update && !unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
@@ -1054,6 +1082,7 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
     if (live.count>VIEW_ROWS || live.messages>VIEW_MESSAGES || live.filter>2 ||
         (live.selected!=255 && live.selected>=live.count)) return;
     // Never let malformed guest strings escape their fixed field.
+    live.version[sizeof live.version-1]=live.update_status[sizeof live.update_status-1]=0;
     live.status[120]=live.draft[120]=0;
     if (unlinking && !strncmp(live.status, "Could not unlink", 16))
         unlinking=false;

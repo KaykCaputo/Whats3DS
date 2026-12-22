@@ -14,6 +14,16 @@ make cia      # Also build build/whats3ds.cia for the HOME Menu
 
 The launcher expects the `org.azahar_emu.Azahar` Flatpak. It keeps its SD card and settings in `build/azahar-old/`, so you can reopen the same session between builds. On Linux x86-64, CIA packaging uses `curl` and `unzip` to fetch makerom on the first run.
 
+## Add a language
+
+Open [assets/translations.csv](assets/translations.csv) in a spreadsheet. Keep the `source` column unchanged. The app uses it to find each label. Edit `en` to change the English wording or `pt-BR` to change the Brazilian Portuguese.
+
+To add Spanish, for example, append an `es` column and enter `Español` in the `language_name` row. Fill in the labels you want to translate. Empty cells use English. Keep `%d` and `%08X` in the same order as the source, and keep each cell on one line within 120 UTF-8 bytes.
+
+Save as UTF-8 CSV with commas. Run `python3 -B scripts/test-translations.py` for a quick check, then `make build` or `make cia`. Open **⋮ → Settings → Language** and tap the language name to cycle through the columns. The app saves the language code in `/3ds/whats3ds/language.txt` on the SD card.
+
+Check short buttons and status messages on the console. The graphical UI uses the system font. The startup console drops accents and falls back to English for scripts it can't display.
+
 ## Find your way around
 
 - `native/main.c` draws both screens and handles touch and button input.

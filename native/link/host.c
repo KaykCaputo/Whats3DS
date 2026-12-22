@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include "bridge.h"
 #include "view.h"
+#include "language.h"
 #include <3ds.h>
 #include <curl/curl.h>
 #include <errno.h>
@@ -87,7 +88,7 @@ void trap(Trap reason) {
     link_diagnostic("Native WASM trap: %s\n", trapDescription(reason));
     const char *message = trapDescription(reason);
     link_record_stderr(message, strlen(message));
-    if (!graphics_active) printf("Runtime error: %s\n", message);
+    if (!graphics_active) printf("%s: %s\n", console_tr("Runtime error"), message);
     wasi_exit(1);
 }
 wasmMemory *wasiMemory(wasmModuleInstance *i) {
@@ -491,7 +492,7 @@ static void present(void) {
 
 static void loading_screen(const char *status) {
     consoleSelect(&top_console);
-    printf("\x1b[0m\x1b[2J\x1b[3;4HWhats3DS\x1b[12;4H%.43s\x1b[27;4HSTART  Exit", status);
+    printf("\x1b[0m\x1b[2J\x1b[3;4HWhats3DS\x1b[12;4H%.43s\x1b[27;4H%s", console_tr(status), console_tr("START  Exit"));
     fflush(stdout);
 }
 
@@ -499,13 +500,11 @@ static void pairing_screen(void) {
     consoleSelect(&top_console);
     printf("\x1b[0m\x1b[97;40m\x1b[2J\x1b[H"
            "\x1b[97;40m\x1b[3;4HWhats3DS"
-           "\x1b[6;4HLink your phone"
-           "\x1b[37;40m\x1b[9;4H1  Open WhatsApp on your phone."
-           "\x1b[12;4H2  Select Linked devices."
-           "\x1b[15;4H3  Tap Link a device."
-           "\x1b[92;40m\x1b[20;4H%-43.43s"
-           "\x1b[27;4HB / START  Cancel\x1b[0m",
-           "Scan the QR code on the touch screen.");
+           "\x1b[6;4H%s\x1b[37;40m\x1b[9;4H%s\x1b[12;4H%s\x1b[15;4H%s"
+           "\x1b[92;40m\x1b[20;4H%-43.43s\x1b[27;4H%s\x1b[0m",
+           console_tr("Link your phone"), console_tr("1  Open WhatsApp on your phone."),
+           console_tr("2  Select Linked devices."), console_tr("3  Tap Link a device."),
+           console_tr("Scan the QR code on the touch screen."), console_tr("B / START  Cancel"));
     fflush(stdout);
 }
 
@@ -581,7 +580,7 @@ void i3_ctr12_updatescreen(wasmModuleInstance *i, U32 stage, U32 ptr, U32 len) {
     if (len) memcpy(detail, link_buffer(i, ptr, len), len);
     detail[len] = 0;
     consoleSelect(&top_console);
-    printf("\x1b[0m\x1b[2J\x1b[3;4HWhats3DS\x1b[9;4H%s\x1b[12;4H%s", heading, detail);
+    printf("\x1b[0m\x1b[2J\x1b[3;4HWhats3DS\x1b[9;4H%s\x1b[12;4H%s", console_tr(heading), detail);
 
     consoleSelect(&bottom_console);
     printf("\x1b[0m\x1b[2J");
@@ -590,10 +589,10 @@ void i3_ctr12_updatescreen(wasmModuleInstance *i, U32 stage, U32 ptr, U32 len) {
         for (int row = 23; row <= 27; ++row) {
             printf("\x1b[%d;4H\x1b[30m\x1b[48;2;111;222;173m %-13s "
                    "\x1b[%d;23H\x1b[97m\x1b[48;2;29;45;55m %-13s \x1b[0m",
-                   row, row == 25 ? accept : "", row, row == 25 ? "B  Skip" : "");
+                   row, row == 25 ? console_tr(accept) : "", row, row == 25 ? console_tr("B  Skip") : "");
         }
     } else if (stage == UPDATE_DOWNLOADING) {
-        printf("\x1b[25;23H\x1b[97m\x1b[48;2;29;45;55m B  Cancel     \x1b[0m");
+        printf("\x1b[25;23H\x1b[97m\x1b[48;2;29;45;55m %-13s \x1b[0m", console_tr("B  Cancel"));
     }
     link_diagnostic("Startup update: %s%s%s\n", heading, len ? " " : "", detail);
     fflush(stdout);
@@ -737,6 +736,7 @@ static int link_session(void) {
     initial_pages = peak_pages = reserved_pages = 0;
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/whats3ds", 0777);
+    language_load();
     unlink("sdmc:/3ds/whats3ds/video.tmp");
     unlink("sdmc:/3ds/whats3ds/media.tmp");
     unlink("sdmc:/3ds/whats3ds/history.tmp");
@@ -830,11 +830,11 @@ static int link_session(void) {
     consoleSelect(&top_console);
     if (!workspace) i3_ctr7_display(NULL, 0, 0);
     if (workspace || update_result) consoleClear();
-    if (update_result) printf("Whats3DS update\n\n%s\n", update_result);
-    if (cancelled) printf("\nLink cancelled.\n");
-    if (first_error_len) printf("\x1b[0m\x1b[2J\x1b[HWhats3DS | Runtime error\n\n%s\n", first_error);
-    if (log_saved) printf("\nDetails: /3ds/whats3ds/runtime.log\n");
-    printf("\nPress START to exit.\n");
+    if (update_result) printf("%s\n\n%s\n", console_tr("Whats3DS update"), console_tr(update_result));
+    if (cancelled) printf("\n%s\n", console_tr("Link cancelled."));
+    if (first_error_len) printf("\x1b[0m\x1b[2J\x1b[HWhats3DS | %s\n\n%s\n", console_tr("Runtime error"), first_error);
+    if (log_saved) printf("\n%s: /3ds/whats3ds/runtime.log\n", console_tr("Details"));
+    printf("\n%s\n", console_tr("Press START to exit."));
     fflush(stdout);
     gfxFlushBuffers();
     gfxSwapBuffers();

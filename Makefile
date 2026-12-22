@@ -12,6 +12,7 @@ run: build
 # build/wasi.mod selects the same patched Whatsmeow used on the console.
 .PHONY: test test-stress
 test:
+	python3 -B scripts/test-translations.py
 	go test ./...
 	go test -modfile=build/wasi.mod go.mau.fi/whatsmeow go.mau.fi/whatsmeow/appstate go.mau.fi/whatsmeow/types -run "^TestConsole"
 	GOOS=wasip1 GOARCH=wasm go test -modfile=build/wasi.mod -exec 'node $(CURDIR)/scripts/test-console.mjs' ./cmd/consolelink

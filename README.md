@@ -43,6 +43,12 @@ Open **WhatsApp → Linked devices → Link a device** on your phone and scan th
 
 To disconnect, open **⋮ → Settings → Unlink device**.
 
+### Language
+
+Open **⋮ → Settings → Language** and tap the language name or press left or right on the D-pad. Choose **Português (Brasil)** for Brazilian Portuguese. The change takes effect right away and stays on the SD card. To switch back, open **⋮ → Configurações → Idioma** and choose **English**.
+
+To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-language).
+
 ## Attachments
 
 Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages.
