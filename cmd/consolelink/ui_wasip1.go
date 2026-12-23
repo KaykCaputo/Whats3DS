@@ -49,6 +49,22 @@ const (
 	laterText   = 0x800000
 )
 
+// Keep the search actions in sync with native/link/view.h.
+const (
+	searchMessages = 0x10000000 + iota
+	searchPrev
+	searchNext
+	searchClose
+	searchHit
+)
+
+type messageResults struct {
+	query  string
+	offset int
+	more   bool
+	hits   []inbox.MessageMatch
+}
+
 var bahiaTime = time.FixedZone("BRT", -3*60*60)
 
 type stickerPlayback struct {
@@ -428,6 +444,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 	}()
 	var chats, visibleChats []inbox.Chat
+	var results *messageResults
 	var search, selected, status, sentDraft, sentChat string
 	drafts := make(chatDrafts)
 	var offset, older, filter int
@@ -918,6 +935,48 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			viewDirty = true
 		default:
 		}
+		jumped := false
+		if key >= searchMessages && key < searchHit+inbox.ViewRows {
+			composing = false
+			switch {
+			case key == searchClose:
+				results = nil
+			case key >= searchHit:
+				if results != nil && int(key-searchHit) < len(results.hits) {
+					hit := results.hits[key-searchHit]
+					at, err := s.MessageOffset(ctx, selected, hit.ID)
+					if err != nil {
+						status = "Message unavailable"
+					} else {
+						older, wantedPart, jumped = at, hit.Part, true
+					}
+					results = nil
+				}
+			default:
+				if key == searchMessages {
+					buf := make([]byte, 121)
+					n := compose(unsafe.SliceData(buf), uint32(len(buf)))
+					if n >= 0 && n < int32(len(buf)) {
+						results = &messageResults{query: strings.TrimSpace(string(buf[:n]))}
+					}
+				}
+				if results != nil {
+					if key == searchNext && results.more {
+						results.offset += inbox.ViewRows
+					}
+					if key == searchPrev {
+						results.offset = max(0, results.offset-inbox.ViewRows)
+					}
+					var err error
+					results.hits, results.more, err = s.SearchMessages(ctx, selected, results.query, results.offset)
+					if err != nil {
+						results = nil
+						status = "Search failed"
+					}
+				}
+			}
+			key, viewDirty = 0, true
+		}
 		if key&0x4000 != 0 {
 			composing = false
 			buf := make([]byte, 121)
@@ -1200,7 +1259,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					anchor := msgs[0]
 					lastPart := max(0, anchor.BodyRunes-1) / inbox.ViewBodyRunes
 					newMessage := selected != textChat || anchor.ID != textMessage
-					if newMessage && key&(up|down|left|right|0x10000) == 0 && older == 0 {
+					if !jumped && newMessage && key&(up|down|left|right|0x10000) == 0 && older == 0 {
 						wantedPart = 0
 					}
 					part := wantedPart
@@ -1215,9 +1274,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					} else if err != nil {
 						return fmt.Errorf("load message text: %w", err)
 					}
-					if newMessage || part != textPart {
+					if jumped || newMessage || part != textPart {
 						textFromEnd = wantedPart < 0 || (key == earlierText) ||
-							(!newMessage && part < textPart)
+							(!jumped && !newMessage && part < textPart)
 						textCursor++
 					}
 					textChat, textMessage, textPart = selected, anchor.ID, part
@@ -1425,6 +1484,21 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				inbox.PutViewMedia(photos, 0, oncePreview)
 			}
 
+			if results != nil {
+				view.SearchResults, view.SearchPrevious, view.SearchNext = true, results.offset > 0, results.more
+				view.Selected, view.Chats = -1, nil
+				for _, hit := range results.hits {
+					sender := view.ActiveName
+					if view.ActiveGroup && hit.Sender != "" {
+						sender = hit.Sender
+					}
+					if hit.Outgoing {
+						sender = ""
+					}
+					date := time.Unix(hit.Stamp, 0).In(bahiaTime).Format("02/01")
+					view.Chats = append(view.Chats, inbox.ViewChat{Outgoing: hit.Outgoing, Name: date + "  " + sender, Preview: hit.Excerpt, Stamp: chatTime(hit.Stamp)})
+				}
+			}
 			packet := view.Encode()
 			if scopeChanged || forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
 				layoutChat, layoutIDs = selected, scopeIDs

@@ -62,7 +62,8 @@ Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
 | Where | Control | What it does |
 | --- | --- | --- |
 | Chat list | Drag up or down, then tap a chat | Scroll through your chats and open one. |
-| Chat list | **Search** | Find a chat by name or phone number. |
+| Chat list | **Search** → **Name or phone number** | Find a chat by name or phone number. |
+| Open chat | **Search** → **Search this chat** | Search messages saved on the SD card. Tap a match to jump to it, use **L** / **R** to change pages or **B** to go back. |
 | Chat | **D-pad Up / Down** | Read older or newer messages, or scroll through a long message. |
 | Chat | **D-pad Left / Right** | Jump back or forward six messages at a time. |
 | Chat | **SELECT** | Ask your phone for older messages in this chat. |

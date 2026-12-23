@@ -26,9 +26,9 @@ const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
 const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+2*ViewSender+ViewQuote+6+2) + 3*121 + 1 + 24 + 48 + 1 + 10
 
 type ViewChat struct {
-	Name, Preview, Stamp string
-	Unread               int
-	Group, Pinned        bool
+	Name, Preview, Stamp    string
+	Unread                  int
+	Group, Pinned, Outgoing bool
 }
 type ViewMessage struct {
 	Body, Stamp, Sender    string
@@ -48,6 +48,9 @@ type View struct {
 	Status, Draft         string
 	ActiveName            string
 	ActiveGroup           bool
+	SearchResults         bool
+	SearchPrevious        bool
+	SearchNext            bool
 	ViewOnceOpen          bool
 	ViewerOpen            bool
 	Version, UpdateStatus string
@@ -107,6 +110,9 @@ func (v View) Encode() []byte {
 		if c.Group {
 			b[at+1] = 1
 		}
+		if c.Outgoing {
+			b[at+1] |= 4
+		}
 		if c.Pinned {
 			b[at+1] |= 2
 		}
@@ -158,6 +164,15 @@ func (v View) Encode() []byte {
 	}
 	if v.ViewerOpen {
 		b[at] |= 4
+	}
+	if v.SearchResults {
+		b[at] |= 8
+	}
+	if v.SearchPrevious {
+		b[at] |= 16
+	}
+	if v.SearchNext {
+		b[at] |= 32
 	}
 	at++
 	put(v.Version, 24)

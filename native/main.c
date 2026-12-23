@@ -49,6 +49,8 @@ static const Tex3DS_SubTexture media_sub={
     .width=VIEW_MEDIA_SIDE, .height=VIEW_MEDIA_SIDE, .left=0, .top=1,
     .right=VIEW_MEDIA_SIDE/64.0f, .bottom=1-VIEW_MEDIA_SIDE/64.0f
 };
+static bool search_menu, message_search;
+static char message_query[LIMIT+1];
 static bool live_post, search_editing, search_submit;
 static const char *settings_error;
 static bool system_keyboard;
@@ -658,7 +660,43 @@ static uint32_t attachment_input(uint32_t keys,int x,int y) {
     return 0;
 }
 
+static const char *search_hint(void) {
+    return message_search ? tr("Search this chat") : tr("Name or phone number");
+}
+
+static void search_screen(void) {
+    box(0,0,320,37,surface);
+    centered(4,8,68,tr("Back"),accent,.52f);
+    if (search_menu) {
+        centered(75,5,170,tr("Search"),ink,.65f);
+        button(12,52,296,tr("Search this chat"),true);
+        button(12,104,296,tr("Name or phone number"),false);
+        return;
+    }
+    char text[132];
+    snprintf(text,sizeof text,"%s",message_query);
+    fit_text(text,155);
+    centered(76,8,164,text,ink,.50f);
+    centered(242,8,74,tr("Search"),accent,.50f);
+    if (!live.count) centered(10,104,300,tr("No matching messages"),muted,.55f);
+    for (int i=0;i<live.count && i<VIEW_ROWS;i++) {
+        const LinkViewChat *hit=&live.chats[i];
+        int y=41+i*51;
+        rounded(9,y,302,47,7,surface);
+        snprintf(text,sizeof text,"%s%s",hit->name,(hit->group & 4) ? tr("You") : "");
+        fit_text(text,228);
+        bounded_label(18,y+3,230,text,accent,.47f);
+        label(259,y+3,hit->stamp,muted,.46f);
+        snprintf(text,sizeof text,"%s",hit->preview);
+        fit_text(text,276);
+        bounded_label(18,y+23,284,text,ink,.50f);
+    }
+    if (live.active_group & RESULTS_PREV) button(9,194,145,tr("Previous"),false);
+    if (live.active_group & RESULTS_NEXT) button(166,194,145,tr("Next"),false);
+}
+
 static void lower_screen(void) {
+    if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) { search_screen(); return; }
     if(live.attachment){attachment_screen();return;}
     if (live.active_group & 4) {
         label(12, 8, tr("Photo viewer"), ink, .70f);
@@ -723,7 +761,7 @@ static void lower_screen(void) {
     }
     const char *shown = active_chat.draft;
     const char *placeholder = tr("Message");
-    if (search_editing) { shown = search_input; placeholder = tr("Name or phone number"); }
+    if (search_editing) { shown = search_input; placeholder = search_hint(); }
     // Keep the insertion point visible as the line fills.
     while (width(shown) > (editing ? 222 : 157)) {
         size_t length;
@@ -877,11 +915,25 @@ static void open_keyboard(void) {
     keyboard_page = LETTERS;
 }
 
+static uint32_t start_search(bool messages) {
+    message_search=messages;
+    search_menu=false;
+    memcpy(search_input,messages ? message_query : search_query,sizeof search_input);
+    search_editing=true;
+    open_keyboard();
+    return 512;
+}
+
 static uint32_t finish_keyboard(void) {
     editing = false;
     if (search_editing) {
         search_editing = false;
         if (!search_submit) return 0x8000;
+        if (message_search) {
+            memcpy(message_query,search_input,sizeof message_query);
+            memcpy(composed,search_input,sizeof composed);
+            return SEARCH_MESSAGES;
+        }
         memcpy(search_query, search_input, sizeof search_query);
         memcpy(composed, search_query, sizeof composed);
         return 0x4000;
@@ -909,7 +961,7 @@ uint32_t link_ui_run_system_keyboard(void) {
     swkbdSetValidation(&keyboard, SWKBD_ANYTHING, SWKBD_FILTER_CALLBACK, 0);
     swkbdSetFilterCallback(&keyboard, check_input_size, NULL);
     swkbdSetInitialText(&keyboard, input_text());
-    swkbdSetHintText(&keyboard, search_editing ? tr("Name or phone number") : tr("Message"));
+    swkbdSetHintText(&keyboard, search_editing ? search_hint() : tr("Message"));
     swkbdSetButton(&keyboard, SWKBD_BUTTON_LEFT, tr("Cancel"), false);
     swkbdSetButton(&keyboard, SWKBD_BUTTON_RIGHT, search_editing ? tr("Find") : tr("Done"), true);
     SwkbdButton button = swkbdInputText(&keyboard, result, sizeof result);
@@ -986,6 +1038,7 @@ bool link_ui_prepare(void) {
     system_keyboard=keyboard_load_system();
     settings_error=NULL;
     settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
+    search_menu=false; message_query[0]=0;
     search_query[0]=search_input[0]=0; composed[0]=0; live_busy=false; photos_pending=false;
     return true;
 }
@@ -1018,13 +1071,32 @@ void link_ui_close(void) {
     C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
-bool link_ui_scrollable(int y) { return !live.attachment && !(live.active_group & 4) && !settings_open && !editing && y>=ROW_Y && y<BAR_Y; }
+bool link_ui_scrollable(int y) { return !search_menu && !(live.active_group & RESULTS_OPEN) && !live.attachment && !(live.active_group & 4) && !settings_open && !editing && y>=ROW_Y && y<BAR_Y; }
 bool link_ui_audio_shortcut(void) {
-    return !live.attachment && !(live.active_group & 6) && !settings_open && !editing &&
+    return !search_menu && !(live.active_group & RESULTS_OPEN) && !live.attachment && !(live.active_group & 6) && !settings_open && !editing &&
            (live.media_flags & AUDIO_AVAILABLE);
 }
 uint32_t link_ui_input(uint32_t keys,int x,int y) {
     if (keys & KEY_START) return 32;
+    if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) {
+        bool touch=keys & KEY_TOUCH;
+        if ((keys & KEY_B) || (touch && y<37 && x<75)) {
+            if (!search_menu) return SEARCH_CLOSE;
+            search_menu=false;
+            return 2048;
+        }
+        if (search_menu) {
+            if ((keys & KEY_A) || (touch && y>=52 && y<96)) return start_search(true);
+            if (touch && y>=104 && y<148) return start_search(false);
+            return 0;
+        }
+        if (touch && y<37 && x>=240) return start_search(true);
+        if ((live.active_group & RESULTS_PREV) && ((keys & KEY_L) || (touch && y>=194 && x<155))) return SEARCH_PREV;
+        if ((live.active_group & RESULTS_NEXT) && ((keys & KEY_R) || (touch && y>=194 && x>=166))) return SEARCH_NEXT;
+        if (touch && x>=9 && x<311 && y>=41 && (y-41)%51<47 && (y-41)/51<live.count)
+            return SEARCH_HIT+(y-41)/51;
+        return 0;
+    }
     if (live.attachment) return attachment_input(keys,x,y);
     if (live.active_group & 4) {
         bool close_touch=(keys & KEY_TOUCH) && x>=10 && x<114 && y>=190 && y<230;
@@ -1091,10 +1163,10 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         return 2048;
     }
     if ((keys & KEY_TOUCH) && y<32 && x>=190) {
-        memcpy(search_input, search_query, sizeof search_input);
-        search_editing=true;
-        open_keyboard();
-        return 512;
+        if (!live.active_name[0]) return start_search(false);
+        message_query[0]=0;
+        search_menu=true;
+        return 2048;
     }
     if ((keys & KEY_TOUCH) && y < 31 && x >= 122 && x < 180 && live.messages)
         return 0x8000000;

@@ -331,7 +331,7 @@ static void ui_worker(void *unused) {
             if (link_ui_editing() && !deferred) {
                 action=link_ui_input(keys,touch.px,touch.py);
                 if (action) dirty=true;
-                if (action==16 || action==1024 || action==0x4000 || action==(ATTACH_ACTION|11) || action==0x8000) deferred=action;
+                if (action==16 || action==1024 || action==0x4000 || action==SEARCH_MESSAGES || action==(ATTACH_ACTION|11) || action==0x8000) deferred=action;
                 action=0;
             } else if (available && !awaiting) {
                 action=deferred;
@@ -360,7 +360,7 @@ static void ui_worker(void *unused) {
                 ui_keyboard_pending = launch_keyboard;
                 ui_action=action;
                 ++ui_issued;
-                if (action==16 || action==1024 || action==0x4000 || action==(ATTACH_ACTION|11)) link_ui_draft(ui_composed,sizeof ui_composed);
+                if (action==16 || action==1024 || action==0x4000 || action==SEARCH_MESSAGES || action==(ATTACH_ACTION|11)) link_ui_draft(ui_composed,sizeof ui_composed);
                 awaiting=(action!=512 && action!=32)?ui_issued:0;
                 ui_wait_started=awaiting?now:0;
                 LightLock_Unlock(&ui_lock);
