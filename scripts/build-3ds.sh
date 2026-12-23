@@ -4,12 +4,8 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 jobs=${JOBS:-4}
 package=${1:-3dsx}
-CIA_VERSION=${CIA_VERSION:-0.2.0}
-export CIA_VERSION
-if ! printf '%s\n' "$CIA_VERSION" | grep -Eq '^(0|[1-9][0-9]?)(\.(0|[1-9][0-9]?)){2}$'; then
-    echo "CIA_VERSION must be a major.minor.micro version." >&2
-    exit 1
-fi
+. ./scripts/build-version.sh
+echo "Building Whats3DS v$CIA_VERSION"
 rev=ff9178509f278e7e958fb0850adabd1bdac1fc2a
 tools=build/tools
 mkdir -p "$tools" build/sqlite3

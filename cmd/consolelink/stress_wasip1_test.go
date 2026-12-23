@@ -82,6 +82,11 @@ func (r stressReleaseTransport) RoundTrip(*http.Request) (*http.Response, error)
 }
 
 func TestStressReconnectAndUpdateChecks(t *testing.T) {
+	// Simulate an installed release even when testing an unversioned binary.
+	previous := appVersion
+	appVersion = "1.0.0"
+	t.Cleanup(func() { appVersion = previous })
+
 	const name = "whats3ds.cia"
 	const version = "v99.0.0"
 	for i := range 48 {

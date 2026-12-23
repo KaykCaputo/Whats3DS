@@ -12,6 +12,7 @@ run: build
 # build/wasi.mod selects the same patched Whatsmeow used on the console.
 .PHONY: test test-stress
 test:
+	sh scripts/test-build-version.sh
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	$(CC) -std=c11 -Wall -Werror native/link/test_keyboard.c -o "$$dir/test_keyboard"; \
 	cd "$$dir"; mkdir -p sdmc:/3ds/whats3ds; ./test_keyboard

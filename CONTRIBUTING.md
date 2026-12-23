@@ -12,6 +12,8 @@ make run      # Build and launch it with the Azahar Flatpak
 make cia      # Also build build/whats3ds.cia for the HOME Menu
 ```
 
+Both builds use the highest stable `vMAJOR.MINOR.MICRO` tag reachable from the current commit. To override it or build from a source archive without Git history, run `CIA_VERSION=0.2.2 make cia` with the desired version. The app and its HOME Menu package use the same value.
+
 The launcher expects the `org.azahar_emu.Azahar` Flatpak. It keeps its SD card and settings in `build/azahar-old/`, so you can reopen the same session between builds. On Linux x86-64, CIA packaging uses `curl` and `unzip` to fetch makerom on the first run.
 
 ## Add a language
