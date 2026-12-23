@@ -78,6 +78,30 @@ func chatTime(stamp int64) string {
 	return time.Unix(stamp, 0).In(bahiaTime).Format("15:04")
 }
 
+type chatDrafts map[string]string
+
+func (d chatDrafts) set(chat, text string) {
+	if text == "" {
+		delete(d, chat)
+	} else {
+		d[chat] = text
+	}
+}
+
+func (d chatDrafts) move(from, to string) {
+	if d[to] == "" {
+		d.set(to, d[from])
+	}
+	delete(d, from)
+}
+
+// A receipt belongs to the submitted text, even if another chat is open now.
+func (d chatDrafts) finish(chat, text string, err error) {
+	if (err == nil || errors.Is(err, whatsapp.ErrLocalAfterSend)) && d[chat] == text {
+		delete(d, chat)
+	}
+}
+
 func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s inbox.Store, once *whatsapp.OncePhotos, feed *historyFeed, reports chan error, updateFilename string, initialUpdate updateCheck) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -404,7 +428,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 	}()
 	var chats, visibleChats []inbox.Chat
-	var search, selected, status, draft, draftChat, sentDraft, sentChat string
+	var search, selected, status, sentDraft, sentChat string
+	drafts := make(chatDrafts)
 	var offset, older, filter int
 	var activeChat inbox.Chat
 	forceDraw := false
@@ -537,8 +562,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			sending := action == 5 && attachments.mode != attachFiles && attachments.mode != attachRecording ||
 				action >= 20 && action < 20+inbox.ViewStickerSlots
 			if !sending || online {
-				if updated := attachments.action(ctx, action, selected, draft); updated != "" {
-					draft, draftChat = updated, selected
+				if updated := attachments.action(ctx, action, selected, drafts[selected]); updated != "" {
+					drafts.set(selected, updated)
 				}
 				if attachments.mode == attachClosed && attachments.label != "" {
 					status = attachments.label
@@ -715,6 +740,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			reconciled = repaired
 			if selected != "" {
 				if canonical, err := inbox.Canonical(ctx, s.DB, selected); err == nil && selected != canonical {
+					drafts.move(selected, canonical)
+					if sentChat == selected {
+						sentChat = canonical
+					}
 					selected = canonical
 					viewDirty = true
 				}
@@ -784,21 +813,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		select {
 		case err := <-sent:
 			pending = false
+			drafts.finish(sentChat, sentDraft, err)
+			sentChat, sentDraft = "", ""
 			forceDraw = true
 			if errors.Is(err, whatsapp.ErrLocalAfterSend) {
 				status = "Sent. Could not save on this 3DS."
-				if draft == sentDraft && draftChat == sentChat {
-					draft = ""
-					draftChat = ""
-				}
 			} else if err != nil {
 				status = "Send unconfirmed; check phone"
 			} else {
 				status = "Sent to WhatsApp"
-				if draft == sentDraft && draftChat == sentChat {
-					draft = ""
-					draftChat = ""
-				}
 			}
 			viewDirty = true
 		default:
@@ -982,8 +1005,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			buf := make([]byte, 121)
 			n := compose(unsafe.SliceData(buf), uint32(len(buf)))
 			if n >= 0 && n < int32(len(buf)) {
-				draft = string(buf[:n])
-				draftChat = selected
+				draft := string(buf[:n])
+				drafts.set(selected, draft)
 				if key&send != 0 && strings.TrimSpace(draft) != "" {
 					if !online {
 						status = "Offline. Draft saved here."
@@ -1322,9 +1345,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					}
 					view.Messages = append(view.Messages, entry)
 				}
-				if draftChat == selected {
-					view.Draft = draft
-				}
+				view.Draft = drafts[selected]
 			}
 			for id, animation := range animations {
 				if animation.slot < 0 {
