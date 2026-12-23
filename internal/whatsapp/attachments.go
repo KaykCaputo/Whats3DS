@@ -283,20 +283,38 @@ func RecentStickerHead(ctx context.Context, s inbox.Store) (hash [32]byte, stamp
 	return
 }
 
-func ConversationSticker(ctx context.Context, s inbox.Store, chat string, offset int) (*waE2E.StickerMessage, inbox.MediaKey, error) {
-	chat, err := inbox.Canonical(ctx, s.DB, chat)
+// ConversationStickerKeys keeps one source per sticker, newest first. Bound
+// descriptor reads even if the chat contains hundreds of identical stickers.
+func ConversationStickerKeys(ctx context.Context, s inbox.Store, chat string) ([]inbox.MediaKey, error) {
+	jid, err := inbox.Canonical(ctx, s.DB, chat)
 	if err != nil {
-		return nil, inbox.MediaKey{}, err
+		return nil, err
 	}
-	var raw []byte
-	key := inbox.MediaKey{JID: chat}
-	err = s.DB.QueryRowContext(ctx, `SELECT p.descriptor,m.id`+chatStickerRows+
-		` ORDER BY m.stamp DESC,m.id DESC LIMIT 1 OFFSET ?3`, s.Account, chat, offset).Scan(&raw, &key.ID)
+	rows, err := s.DB.QueryContext(ctx, `SELECT m.id,p.descriptor`+chatStickerRows+
+		` ORDER BY m.stamp DESC,m.id DESC LIMIT ?3`, s.Account, jid, 4*recentStickerLimit)
 	if err != nil {
-		return nil, key, err
+		return nil, err
 	}
-	var sticker waE2E.StickerMessage
-	return &sticker, key, proto.Unmarshal(raw, &sticker)
+	defer rows.Close()
+	seen := make(map[[32]byte]bool)
+	var keys []inbox.MediaKey
+	for len(keys) < recentStickerLimit && rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var st waE2E.StickerMessage
+		if proto.Unmarshal(raw, &st) != nil || !usableSticker(&st) {
+			continue
+		}
+		hash := [32]byte(st.FileSHA256)
+		if !seen[hash] {
+			seen[hash] = true
+			keys = append(keys, inbox.MediaKey{JID: jid, ID: id})
+		}
+	}
+	return keys, rows.Err()
 }
 
 // FindStickerMessage finds a reusable source for a catalog sticker. Match the

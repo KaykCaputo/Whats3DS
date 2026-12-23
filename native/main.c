@@ -448,8 +448,8 @@ static unsigned emoji_page, emoji_start;
 
 enum {
     STICKER_COLS = 3, STICKER_X = 12, STICKER_Y = 36,
-    STICKER_CELL_W = 92, STICKER_CELL_H = 60,
-    STICKER_STEP_X = 102, STICKER_STEP_Y = 66
+    STICKER_CELL_W = 92, STICKER_CELL_H = 62,
+    STICKER_STEP_X = 102, STICKER_STEP_Y = 68
 };
 
 static void attachment_screen(void) {
@@ -491,10 +491,15 @@ static void attachment_screen(void) {
     translate_status(status, sizeof status, live.status);
     fit_text(status,294);
     if (live.attachment == ATTACH_STICKERS) {
-        const char *sections[] = {tr("Recent"), tr("Favorites"), tr("SD")};
+        const char *sections[] = {tr("Recent"), tr("Favorites"), tr("Chat"), tr("SD")};
         unsigned active = (live.text_flags >> 5) & 3;
-        for (unsigned i = 0; i < 3; ++i)
-            button(8 + i * 103, 0, 98, sections[i], active == (i + 1) % 3);
+        box(0,0,320,30,surface);
+        for (unsigned i=0;i<4;i++) {
+            bool selected=active==(i+1)%4;
+            centered(80*i,5,80,sections[i],selected ? accent : ink,.49f);
+            if (selected) box(80*i+8,27,64,3,accent);
+        }
+        if (!live.sticker_count) centered(8,90,304,status,muted,.51f);
         for (unsigned slot = 0; slot < live.sticker_count && slot < VIEW_STICKER_SLOTS; ++slot) {
             int x = STICKER_X + (slot % STICKER_COLS) * STICKER_STEP_X;
             int y = STICKER_Y + (slot / STICKER_COLS) * STICKER_STEP_Y;
@@ -505,14 +510,15 @@ static void attachment_screen(void) {
             if (media_ready[texture] && live_media[texture * VIEW_MEDIA_STRIDE]) {
                 const Tex3DS_SubTexture *sub = live_media[texture * VIEW_MEDIA_STRIDE] == 2 ? &media_sub : &avatar_sub;
                 C2D_Image sticker = { &media_tex[texture], sub };
-                C2D_DrawImageAt(sticker, x + 22, y + 6, 0, NULL, 1.f, 1.f);
+                float scale=54.f/sub->width;
+                C2D_DrawImageAt(sticker,x+(STICKER_CELL_W-54)/2,y+4,0,NULL,scale,scale);
             } else if (live.audio_progress & (1u << slot)) {
                 centered(x, y + 24, STICKER_CELL_W, tr("Unavailable"), muted, .45f);
             } else {
-                label(x + 34, y + 24, "...", muted, .5f);
+                centered(x,y+20,STICKER_CELL_W,"...",muted,.5f);
             }
         }
-        if (*status) label(12, 169, status, muted, .48f);
+        if (live.sticker_count) centered(10,171,300,status,muted,.48f);
         button(12, 196, 92, tr("Back"), false);
         if (live.text_flags & STICKER_PREVIOUS) button(114, 196, 92, tr("Previous"), false);
         if (live.text_flags & STICKER_NEXT) button(216, 196, 92, tr("Next"), false);
@@ -600,8 +606,7 @@ static uint32_t attachment_input(uint32_t keys,int x,int y) {
         return keys?2048:0;
     }
     if (live.attachment == ATTACH_STICKERS) {
-        if (touch && y < STICKER_Y && x >= 8 && x < 312)
-            return ATTACH_ACTION | (26 + (x - 8) / 103);
+        if (touch && y<30) return ATTACH_ACTION | (26+x/80);
         if (touch && y >= 196 && x < 104) return ATTACH_ACTION | 6;
         if ((live.text_flags & STICKER_PREVIOUS) &&
             ((keys & KEY_L) || (touch && y >= 196 && x >= 114 && x < 206)))

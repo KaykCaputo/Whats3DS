@@ -624,7 +624,11 @@ SELECT ?,?,'text-' || n,'Test','Newer text',?+n,0 FROM seq`,
 	if err != nil || !bytes.Equal(loaded.GetFileSHA256(), favorite.GetFileSHA256()) {
 		t.Fatalf("favorite missing from recents: %v", err)
 	}
-	loaded, _, err = ConversationSticker(ctx, s, chat.String(), 0)
+	keys, err := ConversationStickerKeys(ctx, s, chat.String())
+	if err != nil || len(keys) != 1 || keys[0].ID != "chat-sticker" {
+		t.Fatalf("chat stickers %v: %v", keys, err)
+	}
+	loaded, err = ChatSticker(ctx, s, keys[0])
 	if err != nil || !proto.Equal(loaded, original) {
 		t.Fatalf("could not reuse a sticker from the conversation: %v", err)
 	}
@@ -641,6 +645,13 @@ SELECT ?,?,'text-' || n,'Test','Newer text',?+n,0 FROM seq`,
 	if failed := dispatch(&events.Message{Info: types.MessageInfo{ID: "incoming-sticker", Timestamp: time.Now().Add(time.Second),
 		MessageSource: types.MessageSource{Chat: chat}}, Message: &waE2E.Message{StickerMessage: incoming}}); failed {
 		t.Fatal("received sticker did not import")
+	}
+	if failed := dispatch(&events.Message{Info: types.MessageInfo{ID: "repeat", Timestamp: time.Now().Add(-time.Hour), MessageSource: types.MessageSource{Chat: chat}}, Message: &waE2E.Message{StickerMessage: original}}); failed {
+		t.Fatal("repeated sticker did not import")
+	}
+	keys, err = ConversationStickerKeys(ctx, s, chat.String())
+	if err != nil || len(keys) != 2 || keys[0].ID != "incoming-sticker" || keys[1].ID != "chat-sticker" {
+		t.Fatalf("chat stickers %v: %v", keys, err)
 	}
 	if hash, _, err := RecentStickerHead(ctx, s); err != nil || !bytes.Equal(hash[:], third.FileSHA256) {
 		t.Fatalf("received sticker did not become most recent: %v", err)

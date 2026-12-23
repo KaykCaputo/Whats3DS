@@ -85,6 +85,8 @@ Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
 
 Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages.
 
+Tap **Chat** to reuse up to 24 different stickers from the open conversation. **SD** also picks up WebP files one folder deep, so you can keep each pack in its own folder.
+
 Sent and received stickers show up in Recent. To add a sticker to Favorites, scroll until it's the bottom message on the top screen and tap **Star**. Favorite sticker files are saved under `/3ds/whats3ds/stickers/favorites`.
 
 Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated stickers play while selected, and stickers with sound keep their audio when sent again.

@@ -125,6 +125,7 @@ const (
 	stickersSD uint8 = iota
 	stickersRecent
 	stickersFavorite
+	stickersChat
 )
 
 type stickerResult struct {
@@ -143,6 +144,7 @@ type stickerResult struct {
 type attachments struct {
 	store                                  inbox.Store
 	favoriteCount, recentCount, localCount int
+	chatStickers                           []inbox.MediaKey
 	stickerPage, stickerFocus, stickerNext int
 	stickerSection                         uint8
 	stickerEntries                         [inbox.ViewStickerSlots]stickerRequest
@@ -271,6 +273,8 @@ func (a *attachments) stopStickerRequest() {
 
 func (a *attachments) stickerCount() int {
 	switch a.stickerSection {
+	case stickersChat:
+		return len(a.chatStickers)
 	case stickersRecent:
 		return a.recentCount
 	case stickersFavorite:
@@ -359,6 +363,9 @@ func (a *attachments) readStickerEntry(slot int) (stickerRequest, error) {
 	var err error
 	index := a.stickerPage*inbox.ViewStickerSlots + slot
 	switch a.stickerSection {
+	case stickersChat:
+		req.key = a.chatStickers[index]
+		req.descriptor, err = whatsapp.ChatSticker(req.ctx, a.store, req.key)
 	case stickersRecent:
 		req.descriptor, err = whatsapp.RecentSticker(req.ctx, a.store, index)
 	case stickersFavorite:
@@ -381,6 +388,16 @@ func (a *attachments) stickerRequest(slot int) (stickerRequest, error) {
 
 func (a *attachments) selectStickerSection(ctx context.Context, section uint8) {
 	a.stickerSection = section
+	a.chatStickers = nil
+	if section == stickersChat {
+		var err error
+		a.chatStickers, err = whatsapp.ConversationStickerKeys(ctx, a.store, a.chat)
+		if err != nil {
+			a.stopStickerRequest()
+			a.label = "Could not open the sticker list"
+			return
+		}
+	}
 	if section == stickersSD {
 		a.localCount = int(attachmentCommand(9))
 	} else if section == stickersFavorite {
@@ -521,7 +538,10 @@ func (a *attachments) loadStickers(ctx context.Context, c *whatsmeow.Client, fee
 					var err error
 					var source *waE2E.StickerMessage
 					var sourceKey inbox.MediaKey
-					if req.key.ID == "" {
+					if !req.archiveOnly {
+						data = savedFavorite(hash)
+					}
+					if req.key.ID == "" && (len(data) == 0 || req.send && res.descriptor.GetAudioMessage() == nil) {
 						source, sourceKey = whatsapp.FindStickerMessage(work, a.store, req.descriptor.GetFileSHA256())
 						if req.send && res.descriptor.GetAudioMessage() == nil {
 							if audio := whatsapp.FindStickerAudio(work, a.store, hash); audio.GetAudioMessage() != nil {
@@ -545,9 +565,6 @@ func (a *attachments) loadStickers(ctx context.Context, c *whatsmeow.Client, fee
 							res.preview = cached
 							return nil
 						}
-					}
-					if req.favorite {
-						data = savedFavorite(req.descriptor.GetFileSHA256())
 					}
 					if len(data) == 0 {
 						data, err = whatsapp.DownloadSticker(work, c, a.store, req.key, req.descriptor)
@@ -721,15 +738,27 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 		a.camera = false
 		a.kind, a.mode = 2, attachStickers
 		a.stickerPage = 0
-		a.localCount = int(attachmentCommand(9))
 		var err error
-		a.favoriteCount, a.recentCount, _, err = whatsapp.StickerCounts(ctx, a.store, a.chat)
+		var conversation int
+		a.favoriteCount, a.recentCount, conversation, err = whatsapp.StickerCounts(ctx, a.store, a.chat)
 		a.stickerPoll = time.Now().Add(time.Second)
-		fmt.Printf("Sticker picker: favorites=%d recent=%d SD=%d\n", a.favoriteCount, a.recentCount, a.localCount)
-		if err != nil && a.localCount == 0 {
-			a.label = "Could not open the sticker list"
-		} else {
+		// Scan pack folders only when SD is visible. Prefer the first
+		// populated catalog when the phone didn't send a recent list.
+		switch {
+		case a.recentCount > 0:
 			a.selectStickerSection(ctx, stickersRecent)
+		case a.favoriteCount > 0:
+			a.selectStickerSection(ctx, stickersFavorite)
+		case conversation > 0:
+			a.selectStickerSection(ctx, stickersChat)
+			if a.stickerCount() == 0 {
+				a.selectStickerSection(ctx, stickersSD)
+			}
+		default:
+			a.selectStickerSection(ctx, stickersSD)
+			if err != nil && a.localCount == 0 {
+				a.label = "Could not open the sticker list"
+			}
 		}
 	case 3:
 		a.stopPlayer()
@@ -797,9 +826,9 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 		if a.mode == attachStickers {
 			a.sendSticker(ctx, int(action-20))
 		}
-	case 26, 27, 28:
+	case 26, 27, 28, 29:
 		if a.mode == attachStickers {
-			sections := [...]uint8{stickersRecent, stickersFavorite, stickersSD}
+			sections := [...]uint8{stickersRecent, stickersFavorite, stickersChat, stickersSD}
 			a.selectStickerSection(ctx, sections[action-26])
 		}
 	case 6:

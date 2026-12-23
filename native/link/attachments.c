@@ -80,8 +80,7 @@ static void scan(const char *path,bool descend,bool stickers) {
 static void gallery(bool stickers) {
     count=selected=0;
     if(stickers) {
-        scan("sdmc:/3ds/whats3ds/stickers",false,true);
-        scan("sdmc:/3ds/whats3ds/stickers/favorites",false,true);
+        scan("sdmc:/3ds/whats3ds/stickers",true,true);
     }
     else {
         scan("sdmc:/DCIM",true,false);
