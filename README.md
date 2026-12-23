@@ -55,11 +55,36 @@ Tap **Áé** on the Whats3DS keyboard to type an accented letter. Tap **Shift** 
 
 To use the console keyboard for messages and searches, tap **⋮ → Settings → Keyboard** and select **3DS system**. Your choice is saved on the SD card. **Done** returns to the chat with your draft ready to review. Tap the send arrow to send it.
 
+## Controls
+
+Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
+
+| Where | Control | What it does |
+| --- | --- | --- |
+| Chat list | Drag up or down, then tap a chat | Scroll through your chats and open one. |
+| Chat list | **Search** | Find a chat by name or phone number. |
+| Chat | **D-pad Up / Down** | Read older or newer messages, or scroll through a long message. |
+| Chat | **D-pad Left / Right** | Jump back or forward six messages at a time. |
+| Chat | **SELECT** | Ask your phone for older messages in this chat. |
+| Chat | **X** | Refresh your chats and retry missing photos. |
+| Chat | **Star** | Star the bottom message on the top screen. If it's a sticker, it also goes into Favorites. |
+| Chat | **A** or tap the message field | Open the keyboard. |
+| Whats3DS keyboard | **A** | Send your message or run your search. |
+| Whats3DS keyboard | **B** | Close the keyboard and keep your draft, or cancel a search. |
+| Chat | **R** | Play or pause a visible voice message or a sticker with sound. |
+| Chat | **Y** | Open a visible photo. Press **Y** or **B** to close it. |
+| Photo viewer | **A** | Save the original to your SD card when **Save to SD** is available. |
+| Camera | **A** | Take a photo. Press **A** again to send it. |
+| Voice message | **A** | Stop recording. Press **Y** to listen back or **A** again to send it. |
+| Sticker picker | **D-pad**, **L / R**, **A** | Move between stickers, switch pages and send the selected sticker. |
+| Settings or attachments | **B** | Go back or cancel. |
+| In the app | **START** | Exit Whats3DS. |
+
 ## Attachments
 
 Tap the face next to the message field to pick an emoji or sticker. The sticker picker has **Recent**, **Favorites**, and **SD** pages.
 
-Sent and received stickers show up in Recent. Use the left arrow on a sticker message to star the message and add the sticker to Favorites. Favorite sticker files are saved under `/3ds/whats3ds/stickers/favorites`.
+Sent and received stickers show up in Recent. To add a sticker to Favorites, scroll until it's the bottom message on the top screen and tap **Star**. Favorite sticker files are saved under `/3ds/whats3ds/stickers/favorites`.
 
 Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated stickers play while selected, and stickers with sound keep their audio when sent again.
 
@@ -67,9 +92,7 @@ Tap the camera icon to open the viewfinder. Choose the front or rear camera, the
 
 Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
 
-Press **R** to play or pause audio from a visible voice message or sticker. Press **Y** to open a visible photo.
-
-In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
+Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
 
 ## Updates
 
@@ -93,17 +116,18 @@ Everything runs on the 3DS itself. Whats3DS uses Whatsmeow to connect directly t
 
 Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
 
-The source code is here if you want to see how it all works.
+## Troubleshooting
+
+| What you see | What to try |
+| --- | --- |
+| `Could not verify the server certificate. (TLS 60)` | Close Whats3DS and open **System Settings → Other Settings → Date & Time** on your 3DS. Check the date, including the year, and the time. Correct them if needed, then reopen Whats3DS. |
+| `Could not reach WhatsApp. Check the Wi-Fi connection.` | Open **System Settings → Internet Settings → Connection Settings** on your 3DS, pick your Wi-Fi connection and run **Connection Test**. Once it passes, reopen Whats3DS. |
 
 ## Bugs and suggestions
 
 If something breaks or there's a feature you'd like to see, open an [issue](https://github.com/KaykCaputo/Whats3DS/issues).
 
 If you're reporting a bug, please mention which 3DS model you're using and what you were doing when it happened.
-
-## A few limits
-
-This is an unofficial linked-device client, so changes to WhatsApp Web can affect linking and media. The original 3DS has a tight memory budget: a large photo or a complex sticker may not load, and some animated stickers may only show their first frame. WhatsApp can also expire or revoke media links before the console gets a chance to download them.
 
 ## Disclosure
 
