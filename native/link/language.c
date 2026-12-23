@@ -55,7 +55,14 @@ const char *console_tr(const char *source) { return lookup(source, true); }
 // Keep Go's status and control strings intact. The sheet compiler checks
 // both format strings before they can be used with snprintf.
 void translate_status(char *out, size_t size, const char *source) {
-    if (!strncmp(source, "Page ", 5)) {
+    if (!strncmp(source, "Last batch received ", 20)) {
+        char *end;
+        long seconds = strtol(source + 20, &end, 10);
+        if (end != source + 20 && seconds >= 0 && !strcmp(end, "s ago")) {
+            snprintf(out, size, tr("Last batch received %ds ago"), (int)seconds);
+            return;
+        }
+    } else if (!strncmp(source, "Page ", 5)) {
         char *end;
         long page = strtol(source + 5, &end, 10);
         if (page > 0 && !strncmp(end, " of ", 4)) {

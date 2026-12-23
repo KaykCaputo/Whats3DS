@@ -83,6 +83,8 @@ class Translations(unittest.TestCase):
                 self.assertEqual(api.tr(key.encode()), translated(key), key)
         self.assertTrue(api.console_tr(b"Settings").isascii())
         out = ctypes.create_string_buffer(256)
+        api.translate_status(out, len(out), b"Last batch received 12s ago")
+        self.assertEqual(out.value, translated("Last batch received %ds ago") % 12)
         api.translate_status(out, len(out), b"Page 2 of 10")
         self.assertEqual(out.value, translated("Page %d of %d") % (2, 10))
         api.translate_status(out, len(out), b"Microphone error (ABCD1234)")

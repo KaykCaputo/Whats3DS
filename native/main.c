@@ -263,7 +263,7 @@ static void top_screen(void) {
         box(0,0,400,34,surface);
         label(12,4,"Whats3DS",accent,.8f);
         char state[121];
-        snprintf(state, sizeof state, "%s", live_busy ? tr("Loading chats...") : live.attachment ? "" : tr(live.status));
+        translate_status(state, sizeof state, live_busy ? "Loading chats..." : live.attachment ? "" : live.status);
         fit_text(state, 376 / 1.16f);
         label(12,100,state,muted,.58f);
         status_bar("", muted);

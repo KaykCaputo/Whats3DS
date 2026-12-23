@@ -472,6 +472,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	deletionsSynced, _ := s.DeletionsSynced(ctx)
 	pinsSynced = pinsSynced && contactsSynced && stickersSynced && deletionsSynced
 	var historyStatus string
+	var lastBatchAge int64 = -1
 	var pinRetryAt time.Time
 	var syncOnConnect bool
 	var maxView time.Duration
@@ -708,6 +709,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if online != wasOnline {
 			viewDirty = true
+			if !online {
+				feed.lastBatchMillis.Store(0)
+			}
 			if online {
 				feed.exhausted, feed.retryDelay = false, 0
 				backgroundAt = now.Add(10 * time.Second)
@@ -719,6 +723,11 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		wasOnline = online
 		importing := feed.importing.Load()
+		if importing && online && !stale {
+			if age := feed.batchAge(now); age != lastBatchAge {
+				lastBatchAge, viewDirty = age, true
+			}
+		}
 		if importing != wasImporting {
 			viewDirty = true
 			wasImporting = importing
@@ -1125,21 +1134,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			if view.Status == "" && recovering {
 				view.Status = "Restoring saved conversations..."
 			}
-			if view.Status == "" {
-				view.Status = historyStatus
-			}
-			if view.Status == "" {
-				if stale {
-					view.Status = "Waiting for network..."
-				} else if online && importing {
-					view.Status = "Syncing conversations..."
-				} else if online && len(chats) == 0 {
-					view.Status = "Waiting for conversations..."
-				} else if online {
-					view.Status = "Connected"
-				} else {
-					view.Status = "Reconnecting..."
-				}
+			if view.Status == "" || (importing && !pending && unlinkResult == nil) {
+				view.Status = connectionStatus(online, stale, importing, selected == "" && feed.lastBatchMillis.Load() == 0, lastBatchAge, historyStatus)
 			}
 			var avatarTarget string
 			var scopeIDs [inbox.ViewMessages]string
@@ -1376,9 +1372,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 			if oncePending {
 				view.Status = "Opening view-once photo..."
-			} else if onceTarget != "" && status == "" {
+			} else if onceTarget != "" && view.Status == "Connected" {
 				view.Status = "Y: Open view-once photo"
-			} else if imageTarget.ID != "" && status == "" {
+			} else if imageTarget.ID != "" && view.Status == "Connected" {
 				view.Status = "Y: Open photo"
 			}
 			view.AudioAvailable = audioTarget.ID != ""

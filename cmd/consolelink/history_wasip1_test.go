@@ -120,3 +120,27 @@ func TestHistoryRequestsFirstPageAfterShortIdle(t *testing.T) {
 		t.Fatal("history did not start after one second")
 	}
 }
+
+func TestHistoryBatchStatus(t *testing.T) {
+	h := historyFeed{}
+	now := time.Now()
+	if got := connectionStatus(true, false, true, true, h.batchAge(now), ""); got != "Waiting for history..." {
+		t.Fatal(got)
+	}
+	h.betweenBatches(t.Context())
+	now = time.UnixMilli(h.lastBatchMillis.Load()).Add(12 * time.Second)
+	if got := connectionStatus(true, false, true, false, h.batchAge(now), "Loading older messages..."); got != "Last batch received 12s ago" {
+		t.Fatal(got)
+	}
+	h.lastBatchMillis.Store(time.Now().Add(-12 * time.Second).UnixMilli())
+	h.betweenBatches(t.Context())
+	if got := connectionStatus(true, false, true, false, h.batchAge(time.Now()), ""); got != "Last batch received 0s ago" {
+		t.Fatal(got)
+	}
+	if got := connectionStatus(false, false, true, false, 12, "Loading older messages..."); got != "Reconnecting..." {
+		t.Fatal(got)
+	}
+	if got := connectionStatus(true, false, false, false, 12, ""); got != "Connected" {
+		t.Fatal(got)
+	}
+}

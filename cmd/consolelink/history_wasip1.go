@@ -25,25 +25,26 @@ const historyPageSize = 24
 // One automatic request can be in flight. Unsolicited history is imported by
 // the protocol's single history worker before the next page is requested.
 type historyFeed struct {
-	importing     atomic.Bool
-	budget        chan struct{}
-	previewTurn   chan chan struct{}
-	nextPreview   time.Time
-	nextCollect   time.Time
-	lowMemory     bool
-	batchCount    int
-	startedAt     time.Time
-	finished      chan error
-	chat          string
-	anchor        inbox.Message
-	waiting       bool
-	response      bool
-	responseErr   error
-	exhausted     bool
-	retryDelay    time.Duration
-	requestedChat string
-	next          time.Time
-	deadline      time.Time
+	importing       atomic.Bool
+	lastBatchMillis atomic.Int64
+	budget          chan struct{}
+	previewTurn     chan chan struct{}
+	nextPreview     time.Time
+	nextCollect     time.Time
+	lowMemory       bool
+	batchCount      int
+	startedAt       time.Time
+	finished        chan error
+	chat            string
+	anchor          inbox.Message
+	waiting         bool
+	response        bool
+	responseErr     error
+	exhausted       bool
+	retryDelay      time.Duration
+	requestedChat   string
+	next            time.Time
+	deadline        time.Time
 }
 
 func (h *historyFeed) attach(c *whatsmeow.Client) {
@@ -60,6 +61,7 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 		h.budget <- struct{}{}
 		h.batchCount = 0
 		h.startedAt = time.Now()
+		h.lastBatchMillis.Store(0)
 		h.importing.Store(true)
 		fmt.Fprintln(os.Stdout, "History sync started")
 	}
@@ -79,11 +81,39 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 	}
 }
 
+func (h *historyFeed) batchAge(now time.Time) int64 {
+	last := h.lastBatchMillis.Load()
+	if last == 0 {
+		return -1
+	}
+	return max(0, now.UnixMilli()-last) / 1000
+}
+
+func connectionStatus(online, stale, importing, empty bool, age int64, history string) string {
+	switch {
+	case !online:
+		return "Reconnecting..."
+	case stale:
+		return "Waiting for network..."
+	case importing && age >= 0:
+		return fmt.Sprintf("Last batch received %ds ago", age)
+	case importing:
+		return "Waiting for history..."
+	case history != "":
+		return history
+	case empty:
+		return "Waiting for history..."
+	default:
+		return "Connected"
+	}
+}
+
 // Let one compact preview run after a committed batch. Keep the main
 // memory slot occupied so full photos and app-state downloads cannot overlap.
 func (h *historyFeed) betweenBatches(ctx context.Context) {
 	h.batchCount++
 	now := time.Now()
+	h.lastBatchMillis.Store(now.UnixMilli())
 	if ctx.Err() != nil {
 		return
 	}
