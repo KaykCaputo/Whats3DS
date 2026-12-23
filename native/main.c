@@ -74,7 +74,51 @@ static KeyboardPage keyboard_page;
 static unsigned text_page;
 static bool text_more;
 static C2D_TextBuf textbuf, measurebuf;
-static u32 background, surface, ink, muted, accent, tint, white;
+static u32 background, surface, ink, muted, accent, tint;
+static u32 selected_row, receipt_color, quote_color, quote_fill, sent_time, danger;
+static u32 header, header_ink, header_action, tab_inactive, wallpaper, outgoing, action_fill;
+static bool light_theme;
+static const char theme_path[] = "sdmc:/3ds/whats3ds/theme.txt";
+
+static bool load_light_theme(void) {
+    FILE *file = fopen(theme_path, "r");
+    if (!file) return false;
+    char value[16];
+    bool light = fgets(value, sizeof value, file) && !strcmp(value, "light");
+    fclose(file);
+    return light;
+}
+
+static bool save_theme(bool light) {
+    FILE *file = fopen(theme_path, "w");
+    if (!file) return false;
+    bool written = fputs(light ? "light" : "dark", file) >= 0;
+    return fclose(file) == 0 && written;
+}
+
+static void apply_theme(bool light) {
+    light_theme = light;
+    background = light ? C2D_Color32(240,242,245,255) : C2D_Color32(16,26,34,255);
+    surface = light ? C2D_Color32(255,255,255,255) : C2D_Color32(29,45,55,255);
+    ink = light ? C2D_Color32(17,27,33,255) : C2D_Color32(237,245,244,255);
+    muted = light ? C2D_Color32(84,101,111,255) : C2D_Color32(176,196,195,255);
+    accent = light ? C2D_Color32(0,112,93,255) : C2D_Color32(111,222,173,255);
+    tint = light ? C2D_Color32(211,241,231,255) : C2D_Color32(32,91,77,255);
+    selected_row = light ? C2D_Color32(240,245,244,255) : C2D_Color32(46,62,69,255);
+    receipt_color = light ? C2D_Color32(0,135,190,255) : C2D_Color32(104,209,250,255);
+    quote_color = light ? accent : C2D_Color32(135,206,250,255);
+    quote_fill = light ? C2D_Color32(211,242,195,255) : C2D_Color32(26,74,63,255);
+    sent_time = light ? muted : C2D_Color32(195,212,209,255);
+    header = light ? C2D_Color32(0,128,105,255) : surface;
+    header_ink = light ? surface : ink;
+    header_action = light ? surface : accent;
+    tab_inactive = light ? C2D_Color32(195,230,223,255) : ink;
+    wallpaper = light ? C2D_Color32(239,234,226,255) : background;
+    outgoing = light ? C2D_Color32(225,255,199,255) : tint;
+    action_fill = light ? C2D_Color32(0,168,132,255) : tint;
+    danger = light ? C2D_Color32(255,216,215,255) : C2D_Color32(115,49,56,255);
+}
+
 static void box(int x, int y, int w, int h, u32 color) {
     C2D_DrawRectSolid(x, y, 0, w, h, color);
 }
@@ -191,7 +235,7 @@ static void avatar(int id, int x, int y) {
             while (n<4 && ((unsigned char)name[n]&0xc0)==0x80) n++;
             memcpy(initial,name,n);
         }
-        label(x-5,y-10,initial,white,.58f);
+        label(x-5,y-10,initial,C2D_Color32(255,255,255,255),.58f);
     }
 }
 
@@ -254,16 +298,16 @@ static void top_screen(void) {
         return;
     }
     if ((live.active_group & 2) && media_ready[0] && live_media[0]) {
-        box(0, 0, 400, 34, surface);
-        label(12, 4, tr("View-once photo"), ink, .65f);
+        box(0, 0, 400, 34, header);
+        label(12, 4, tr("View-once photo"), header_ink, .65f);
         C2D_Image image = {&media_tex[0], &media_sub};
         C2D_DrawImageAt(image, 116, 43, 0, NULL, 3.5f, 3.5f);
         status_bar("B or Y to close", accent);
         return;
     }
     if (!live.active_name[0]) {
-        box(0,0,400,34,surface);
-        label(12,4,"Whats3DS",accent,.8f);
+        box(0,0,400,34,header);
+        label(12,4,"Whats3DS",header_action,.8f);
         char state[121];
         translate_status(state, sizeof state, live_busy ? "Loading chats..." : live.attachment ? "" : live.status);
         fit_text(state, 376 / 1.16f);
@@ -272,11 +316,12 @@ static void top_screen(void) {
         return;
     }
     const Chat *chat = &active_chat;
-    box(0, 0, 400, 34, surface);
+    if (light_theme) box(0, 34, 400, 188, wallpaper);
+    box(0, 0, 400, 34, header);
     avatar(ACTIVE_CHAT, 19, 17);
     char title[121]; snprintf(title,sizeof title,"%s",live.active_name);
     fit_text(title,345/1.3f);
-    label(41, 4, title, white, .65f);
+    label(41, 4, title, header_ink, .65f);
     text_more = false;
     int bottom = 217;
     for (int i = chat->count - 1; i >= 0; --i) {
@@ -355,6 +400,14 @@ static void top_screen(void) {
         if (bubble < 72)
             bubble = 72;
         int h = count * 17 + 17 + quote_height + (show_sender ? 15 : 0);
+        // Leave room for the time and delivery ticks on the final line.
+        if (light_theme && count && !has_media && !voice_message) {
+            int with_time = (int)(width(lines[count-1]) * 1.1f) + (m->mine ? 73 : 54);
+            if (with_time <= 345) {
+                if (bubble < with_time) bubble = with_time;
+                h -= 9;
+            }
+        }
         if(voice_message && h<53)h=53;
         if (has_media) {
             if (bubble < media_side + 16) bubble = media_side + 16;
@@ -364,17 +417,25 @@ static void top_screen(void) {
         if (bottom - h < 38)
             break;
         int x = m->mine ? 390 - bubble : 10;
-        u32 fill = m->mine ? tint : surface;
-        rounded(x, bottom - h, bubble, h, 8, fill);
+        u32 fill = m->mine ? outgoing : surface;
+        if (light_theme) {
+            int edge = m->mine ? x + bubble : x;
+            int dir = m->mine ? 1 : -1;
+            int y = bottom - h;
+            rounded(x, y + 1, bubble, h, 7, C2D_Color32(219,215,207,255));
+            C2D_DrawTriangle(edge - 8*dir, y, fill, edge + 6*dir, y, fill,
+                             edge - 8*dir, y + 16, fill, 0);
+        }
+        rounded(x, bottom - h, bubble, h, light_theme ? 7 : 8, fill);
         int stamp_x = x + bubble - 37;
         if (m->mine) {
             stamp_x -= 19;
-            u32 tick = m->receipt >= 2 ? C2D_Color32(104,209,250,255) : muted;
+            u32 tick = m->receipt >= 2 ? receipt_color : muted;
             draw_tick(x + bubble - 20, bottom - 12, tick);
             if (m->receipt >= 1) draw_tick(x + bubble - 15, bottom - 12, tick);
         }
         label(stamp_x, bottom - 14, m->stamp,
-              m->mine ? C2D_Color32(195,212,209,255) : muted, .43f);
+              m->mine ? sent_time : muted, .43f);
         if (m->media_kind == 3) visible_media |= 1u << i;
         int text_y=bottom-h+2;
         if (show_sender) {
@@ -382,9 +443,9 @@ static void top_screen(void) {
             text_y += 15;
         }
         if (quoted) {
-            u32 stripe = C2D_Color32(135, 206, 250, 255);
+            u32 stripe = quote_color;
             rounded(x + 6, text_y + 1, bubble - 12, 31, 4,
-                    m->mine ? C2D_Color32(26, 74, 63, 255) : background);
+                    m->mine ? quote_fill : background);
             box(x + 6, text_y + 2, 3, 29, stripe);
             label(x + 16, text_y + 1, author, stripe, .46f);
             label(x + 16, text_y + 15, excerpt, muted, .46f);
@@ -410,10 +471,10 @@ static void top_screen(void) {
         if(voice_message) {
             C2D_DrawCircleSolid(x+20,text_y+14,0,10,accent);
             if (m->audio_active && (live.media_flags & AUDIO_PLAYING)) {
-                box(x+16,text_y+9,3,10,white);
-                box(x+21,text_y+9,3,10,white);
+                box(x+16,text_y+9,3,10,ink);
+                box(x+21,text_y+9,3,10,ink);
             } else {
-                C2D_DrawTriangle(x+18,text_y+8,x+18,text_y+20,x+25,text_y+14,white,white,white,0);
+                C2D_DrawTriangle(x+18,text_y+8,x+18,text_y+20,x+25,text_y+14,ink,ink,ink,0);
             }
             bounded_label(x+38,text_y+2,bubble-48,m->audio_active && (live.media_flags & AUDIO_LOADING) ? tr("Loading audio...") : body,ink,.50f);
             C2D_DrawLine(x+40,text_y+28,muted,x+bubble-14,text_y+28,muted,2,0);
@@ -493,11 +554,11 @@ static void attachment_screen(void) {
     if (live.attachment == ATTACH_STICKERS) {
         const char *sections[] = {tr("Recent"), tr("Favorites"), tr("Chat"), tr("SD")};
         unsigned active = (live.text_flags >> 5) & 3;
-        box(0,0,320,30,surface);
+        box(0,0,320,30,header);
         for (unsigned i=0;i<4;i++) {
             bool selected=active==(i+1)%4;
-            centered(80*i,5,80,sections[i],selected ? accent : ink,.49f);
-            if (selected) box(80*i+8,27,64,3,accent);
+            centered(80*i,5,80,sections[i],selected ? header_action : tab_inactive,.49f);
+            if (selected) box(80*i+8,27,64,3,header_action);
         }
         if (!live.sticker_count) centered(8,90,304,status,muted,.51f);
         for (unsigned slot = 0; slot < live.sticker_count && slot < VIEW_STICKER_SLOTS; ++slot) {
@@ -670,10 +731,10 @@ static const char *search_hint(void) {
 }
 
 static void search_screen(void) {
-    box(0,0,320,37,surface);
-    centered(4,8,68,tr("Back"),accent,.52f);
+    box(0,0,320,37,header);
+    centered(4,8,68,tr("Back"),header_action,.52f);
     if (search_menu) {
-        centered(75,5,170,tr("Search"),ink,.65f);
+        centered(75,5,170,tr("Search"),header_ink,.65f);
         button(12,52,296,tr("Search this chat"),true);
         button(12,104,296,tr("Name or phone number"),false);
         return;
@@ -681,8 +742,8 @@ static void search_screen(void) {
     char text[132];
     snprintf(text,sizeof text,"%s",message_query);
     fit_text(text,155);
-    centered(76,8,164,text,ink,.50f);
-    centered(242,8,74,tr("Search"),accent,.50f);
+    centered(76,8,164,text,header_ink,.50f);
+    centered(242,8,74,tr("Search"),header_action,.50f);
     if (!live.count) centered(10,104,300,tr("No matching messages"),muted,.55f);
     for (int i=0;i<live.count && i<VIEW_ROWS;i++) {
         const LinkViewChat *hit=&live.chats[i];
@@ -700,6 +761,11 @@ static void search_screen(void) {
     if (live.active_group & RESULTS_NEXT) button(166,194,145,tr("Next"),false);
 }
 
+// The audio shortcut shares the tab strip when a voice message is selected.
+static int filter_width(void) {
+    return live.media_flags & AUDIO_AVAILABLE ? 80 : 106;
+}
+
 static void lower_screen(void) {
     if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) { search_screen(); return; }
     if(live.attachment){attachment_screen();return;}
@@ -714,39 +780,40 @@ static void lower_screen(void) {
         return;
     }
     if (settings_open) {
-        box(0, 0, 320, 36, surface);
-        bounded_label(12, 6, 66, tr("Back"), muted, .53f);
-        centered(78, 4, 164, tr("Settings"), ink, .68f);
-        rounded(10, 39, 300, 36, 9, tint);
-        bounded_label(20, 47, 83, tr("Language"), ink, .52f);
-        label(109, 47, "<", ink, .52f);
-        centered(122, 47, 160, language_name(), ink, .52f);
-        label(287, 47, ">", ink, .52f);
-        rounded(10, 79, 300, 36, 9, tint);
-        bounded_label(20, 87, 83, tr("Keyboard"), ink, .52f);
-        label(109, 87, "<", ink, .52f);
-        centered(122, 87, 160, system_keyboard ? tr("3DS system") : "Whats3DS", ink, .52f);
-        label(287, 87, ">", ink, .52f);
+        box(0, 0, 320, 30, header);
+        bounded_label(12, 5, 66, tr("Back"), light_theme ? header_ink : muted, .53f);
+        centered(78, 2, 164, tr("Settings"), header_ink, .64f);
+        const char *names[] = {tr("Language"), tr("Keyboard"), tr("Theme")};
+        const char *values[] = {language_name(), system_keyboard ? tr("3DS system") : "Whats3DS",
+                                light_theme ? tr("Light") : tr("Dark")};
+        for (int i=0; i<3; i++) {
+            int y = 34 + i*35;
+            rounded(10, y, 300, 31, 7, surface);
+            bounded_label(20, y+6, 83, names[i], ink, .52f);
+            label(109, y+6, "<", accent, .52f);
+            centered(122, y+6, 160, values[i], ink, .52f);
+            label(287, y+6, ">", accent, .52f);
+        }
         const char *prompt = confirm_unlink ? tr("Remove this device from WhatsApp?") :
             settings_error ? settings_error : tr("Linked device");
-        bounded_label(16, 117, 288, prompt, ink, .49f);
+        bounded_label(16, 137, 288, prompt, ink, .49f);
         if (unlinking) {
-            bounded_label(16, 147, 288, tr("Unlinking device..."), muted, .50f);
+            bounded_label(16, 163, 288, tr("Unlinking device..."), muted, .50f);
         } else {
-            rounded(10, 139, 174, 38, 9, C2D_Color32(115,49,56,255));
-            centered(10, 147, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .54f);
+            rounded(10, 157, 174, 33, 7, danger);
+            centered(10, 163, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .54f);
             if (confirm_unlink) {
-                rounded(190, 139, 120, 38, 9, surface);
-                centered(190, 147, 120, tr("Cancel"), ink, .54f);
+                rounded(190, 157, 120, 33, 7, surface);
+                centered(190, 163, 120, tr("Cancel"), ink, .54f);
             }
         }
         char version[150];
         snprintf(version, sizeof version, "%s %s", tr("Version"), live.version);
-        bounded_label(12, 183, 205, version, ink, .50f);
-        bounded_label(12, 207, live.can_update ? 205 : 296, tr(live.update_status), muted, .47f);
+        bounded_label(12, 194, 205, version, ink, .50f);
+        bounded_label(12, 215, live.can_update ? 205 : 296, tr(live.update_status), muted, .47f);
         if (live.can_update) {
-            rounded(222, 187, 88, 40, 10, tint);
-            centered(222, 198, 88, tr("Update"), ink, .55f);
+            rounded(222, 195, 88, 40, 10, tint);
+            centered(222, 205, 88, tr("Update"), ink, .55f);
         }
         return;
     }
@@ -776,19 +843,20 @@ static void lower_screen(void) {
     bounded_label(editing?12:39, bar + 13, editing?222:157, *shown ? shown : placeholder,
                   *shown ? ink : muted, .5f);
     if (!editing) {
-        box(0, 0, 320, 31, surface);
-        label(10, 1, "Whats3DS", accent, .8f);
+        box(0, 0, 320, light_theme ? ROW_Y : 31, header);
+        if (light_theme) box(0, ROW_Y, 320, BAR_Y-ROW_Y, surface);
+        label(10, 1, "Whats3DS", header_action, .8f);
         if (live.messages) {
-            rounded(122, 3, 58, 25, 11, tint);
-            C2D_DrawLine(130, 15, ink, 141, 15, ink, 1.5f, 0);
-            C2D_DrawLine(130, 15, ink, 135, 10, ink, 1.5f, 0);
-            C2D_DrawLine(130, 15, ink, 135, 20, ink, 1.5f, 0);
-            centered(143, 5, 37, tr("Star"), ink, .46f);
+            if (!light_theme) rounded(122, 3, 58, 25, 11, tint);
+            C2D_DrawLine(130, 15, header_ink, 141, 15, header_ink, 1.5f, 0);
+            C2D_DrawLine(130, 15, header_ink, 135, 10, header_ink, 1.5f, 0);
+            C2D_DrawLine(130, 15, header_ink, 135, 20, header_ink, 1.5f, 0);
+            centered(143, light_theme ? 8 : 5, 37, tr("Star"), header_ink, .46f);
         }
-        rounded(190, 3, 89, 25, 11, background);
-        centered(190, 5, 89, tr("Search"), ink, .50f);
+        if (!light_theme) rounded(190, 3, 89, 25, 11, background);
+        centered(190, light_theme ? 7 : 5, 89, tr("Search"), header_ink, .50f);
         for (int i = 0; i < 3; ++i)
-            C2D_DrawCircleSolid(300, 8+7*i, 0, 1.6f, ink);
+            C2D_DrawCircleSolid(300, 8+7*i, 0, 1.6f, header_ink);
         if (search_query[0]) {
             char query[121];
             snprintf(query, sizeof query, "%s", search_query);
@@ -799,9 +867,16 @@ static void lower_screen(void) {
         } else {
             const char *tabs[] = {tr("All"), tr("Unread"), tr("Groups")};
             for (int i = 0; i < 3; ++i) {
-                int x = 7 + 76 * i;
-                rounded(x, 36, 69, 23, 11, i == live.filter ? tint : surface);
-                centered(x, 39, 69, tabs[i], ink, .5f);
+                if (light_theme) {
+                    int w = filter_width();
+                    bool active = i == live.filter;
+                    centered(i*w, 38, w, tabs[i], active ? header_ink : tab_inactive, .51f);
+                    if (active) box(i*w, ROW_Y-3, w, 3, header_ink);
+                } else {
+                    int x = 7 + 76 * i;
+                    rounded(x, 36, 69, 23, 11, i == live.filter ? tint : surface);
+                    centered(x, 39, 69, tabs[i], ink, .5f);
+                }
             }
             if (live.media_flags & AUDIO_AVAILABLE) {
                 const char *action = (live.media_flags & AUDIO_LOADING) ? tr("Loading") :
@@ -810,16 +885,16 @@ static void lower_screen(void) {
                 centered(239,39,73,action,ink,.46f);
             }
         }
-        C2D_DrawCircleSolid(292,bar+24,0,18,tint);
+        C2D_DrawCircleSolid(292,bar+24,0,18,action_fill);
         if(active_chat.draft[strspn(active_chat.draft," ")]) {
-            C2D_DrawTriangle(284,bar+16,white,302,bar+24,white,284,bar+32,white,0);
-            C2D_DrawTriangle(283,bar+22,tint,293,bar+24,tint,283,bar+26,tint,0);
+            C2D_DrawTriangle(284,bar+16,header_ink,302,bar+24,header_ink,284,bar+32,header_ink,0);
+            C2D_DrawTriangle(283,bar+22,action_fill,293,bar+24,action_fill,283,bar+26,action_fill,0);
         } else {
-            rounded(288,bar+13,8,14,3,white);
-            C2D_DrawLine(285,bar+22,white,285,bar+28,white,1.6f,0);
-            C2D_DrawLine(299,bar+22,white,299,bar+28,white,1.6f,0);
-            C2D_DrawLine(285,bar+28,white,299,bar+28,white,1.6f,0);
-            C2D_DrawLine(292,bar+28,white,292,bar+34,white,1.6f,0);
+            rounded(288,bar+13,8,14,3,header_ink);
+            C2D_DrawLine(285,bar+22,header_ink,285,bar+28,header_ink,1.6f,0);
+            C2D_DrawLine(299,bar+22,header_ink,299,bar+28,header_ink,1.6f,0);
+            C2D_DrawLine(285,bar+28,header_ink,299,bar+28,header_ink,1.6f,0);
+            C2D_DrawLine(292,bar+28,header_ink,292,bar+34,header_ink,1.6f,0);
         }
         if (!live.count) {
             const char *empty = search_query[0] ? tr("No matching contacts") :
@@ -831,7 +906,7 @@ static void lower_screen(void) {
             const LinkViewChat *c = &live.chats[id];
             int y = ROW_Y + id * ROW_H;
             if (id == live.selected) {
-                box(0, y, 320, ROW_H, C2D_Color32(46, 62, 69, 255));
+                box(0, y, 320, ROW_H, selected_row);
                 box(0, y, 3, ROW_H, accent);
             }
             avatar(id, 23, y + 21);
@@ -862,7 +937,7 @@ static void lower_screen(void) {
                 }
                 label(295 - (int)(width(badge) * .45f), y + 24, badge, background, .45f);
             }
-            box(48, y + ROW_H - 1, 262, 1, surface);
+            box(48, y + ROW_H - 1, 262, 1, light_theme ? C2D_Color32(228,232,233,255) : surface);
         }
         return;
     }
@@ -1035,9 +1110,7 @@ bool link_ui_prepare(void) {
         if (measurebuf) C2D_TextBufDelete(measurebuf);
         C2D_Fini(); C3D_Fini(); return false;
     }
-    background=C2D_Color32(16,26,34,255); surface=C2D_Color32(29,45,55,255);
-    white=ink=C2D_Color32(237,245,244,255); muted=C2D_Color32(176,196,195,255);
-    accent=C2D_Color32(111,222,173,255); tint=C2D_Color32(32,91,77,255);
+    apply_theme(load_light_theme());
     ui_open=true; editing=false; live_post=false;
     text_page=0; text_more=false;
     system_keyboard=keyboard_load_system();
@@ -1117,28 +1190,36 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
     }
     if (!editing && !settings_open && (keys & KEY_SELECT)) return 0x100000;
     if (settings_open) {
-        if ((keys & KEY_B) || ((keys & KEY_TOUCH) && y<36 && x<90)) {
+        if ((keys & KEY_B) || ((keys & KEY_TOUCH) && y<30 && x<90)) {
             if (confirm_unlink) confirm_unlink=false;
             else settings_open=false;
             return 2048;
         }
-        bool language_tap = (keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= 39 && y < 75;
+        bool language_tap = (keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= 34 && y < 65;
         if (!unlinking && !confirm_unlink && (language_tap || (keys & (KEY_LEFT | KEY_RIGHT)))) {
             bool previous = language_tap ? x >= 100 && x < 140 : (keys & KEY_LEFT) != 0;
             settings_error = language_step(previous ? -1 : 1) ? NULL : tr("Could not save language");
             return 2048;
         }
         if (!unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
-            x >= 10 && x < 310 && y >= 79 && y < 115) {
+            x >= 10 && x < 310 && y >= 69 && y < 100) {
             if (keyboard_save_system(!system_keyboard)) {
                 system_keyboard = !system_keyboard;
                 settings_error = NULL;
             } else settings_error = tr("Could not save keyboard");
             return 2048;
         }
+        if (!unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
+            x >= 10 && x < 310 && y >= 104 && y < 135) {
+            if (save_theme(!light_theme)) {
+                apply_theme(!light_theme);
+                settings_error = NULL;
+            } else settings_error = tr("Could not save theme");
+            return 2048;
+        }
         if (live.can_update && !unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
-            x>=222 && y>=187 && y<227) return 0x200000;
-        if (!unlinking && (keys & KEY_TOUCH) && y>=139 && y<177) {
+            x>=222 && y>=195 && y<235) return 0x200000;
+        if (!unlinking && (keys & KEY_TOUCH) && y>=157 && y<190) {
             if (x>=10 && x<184) {
                 if (confirm_unlink) {
                     confirm_unlink=false;
@@ -1200,6 +1281,11 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
     }
     if (keys & KEY_TOUCH) {
         if (y>=65 && y<194) return 0x10000 | ((y-65)/43);
+        if (light_theme && !search_query[0] && y>=32 && y<ROW_Y) {
+            if (x>=240 && (live.media_flags & AUDIO_AVAILABLE)) return 0x2000000;
+            int index = x / filter_width();
+            return 0x20000 | (index < 3 ? index : 2);
+        }
         if (!search_query[0] && y>=36 && y<59) {
             if (x>=239 && (live.media_flags & AUDIO_AVAILABLE)) return 0x2000000;
             if (x>=7 && x<235) return 0x20000 | ((x-7)/76);

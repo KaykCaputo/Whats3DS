@@ -49,6 +49,10 @@ Open **⋮ → Settings → Language** and tap the language name or press left o
 
 To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-language).
 
+### Theme
+
+Tap **⋮ → Settings → Theme** to switch between **Dark** and **Light**. Whats3DS starts in dark mode and saves your choice on the SD card.
+
 ### Keyboard
 
 Tap **Áé** on the Whats3DS keyboard to type an accented letter. Tap **Shift** for uppercase. After you pick a letter, the regular keys return.
