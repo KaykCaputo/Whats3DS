@@ -142,7 +142,10 @@ func (v View) Encode() []byte {
 		if m.Mine {
 			b[at] = 1 | byte(m.Receipt)<<1
 		}
-		if m.MediaKind <= 3 {
+		if m.MediaKind == VideoKind {
+			// Image slots reuse the audio-active bit for video.
+			b[at] |= 1<<3 | 128
+		} else if m.MediaKind <= 3 {
 			b[at] |= m.MediaKind << 3
 		}
 		if m.PreviewSlot <= ViewMediaSlots {

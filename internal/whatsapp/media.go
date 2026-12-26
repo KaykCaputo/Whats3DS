@@ -77,7 +77,7 @@ func (b *boundedMediaBody) Read(p []byte) (int, error) {
 }
 
 func captureMedia(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.Message, historical bool) error {
-	if e.IsViewOnce || e.IsEphemeral || e.Message == nil {
+	if isViewOnce(e) || e.IsEphemeral || e.Message == nil {
 		return nil
 	}
 	var m inbox.Media
@@ -92,6 +92,17 @@ func captureMedia(ctx context.Context, s inbox.Store, q inbox.Execer, e *events.
 				DirectPath: im.DirectPath, URL: im.URL, FileLength: im.FileLength, MediaKey: im.MediaKey,
 				FileSHA256: im.FileSHA256, FileEncSHA256: im.FileEncSHA256,
 			}
+		}
+	}
+	if v := e.Message.GetVideoMessage(); v != nil {
+		m.Kind = inbox.VideoKind
+		if b := v.GetJPEGThumbnail(); len(b) <= embeddedMax {
+			m.Embedded = b
+		}
+		desc = &waE2E.VideoMessage{
+			DirectPath: v.DirectPath, URL: v.URL, FileLength: v.FileLength, MediaKey: v.MediaKey,
+			FileSHA256: v.FileSHA256, FileEncSHA256: v.FileEncSHA256, Mimetype: v.Mimetype,
+			Width: v.Width, Height: v.Height, Seconds: v.Seconds,
 		}
 	}
 	if st := e.Message.GetStickerMessage(); st != nil {

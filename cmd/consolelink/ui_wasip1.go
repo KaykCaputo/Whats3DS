@@ -1361,7 +1361,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					if visibleMask&(1<<index) != 0 && entry.MediaKind == 1 {
 						imageTarget = inbox.MediaKey{JID: selected, ID: m.ID}
 					}
-					if viewer.ctx == nil && oncePreview == nil && slot < inbox.ViewMediaSlots && visibleMask&(1<<index) != 0 && m.HasMedia && m.Media.Kind <= 2 {
+					if viewer.ctx == nil && oncePreview == nil && slot < inbox.ViewMediaSlots && visibleMask&(1<<index) != 0 && m.HasMedia && (m.Media.Kind <= 2 || m.Media.Kind == inbox.VideoKind) {
 						if animation := animations[mediaKey]; animation != nil {
 							animation.slot = int(slot)
 							inbox.PutViewMedia(photos, int(slot), animation.frames[animation.index].Pixels)
@@ -1385,7 +1385,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 								animationCandidate.ID == "" && !now.Before(animationRetry[mediaKey]) {
 								animationCandidate = mediaKey
 							}
-							if local || online && m.Media.PreviewDue(now.Unix()) {
+							if local || m.Media.Kind != inbox.VideoKind && online && m.Media.PreviewDue(now.Unix()) {
 								if pictureCandidate.ID == "" || local && !pictureEmbedded ||
 									local == pictureEmbedded && pictureKind != 2 && m.Media.Kind == 2 {
 									pictureCandidate, pictureKind, pictureEmbedded = mediaKey, m.Media.Kind, local

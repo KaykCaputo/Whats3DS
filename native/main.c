@@ -334,11 +334,12 @@ static void top_screen(void) {
         const char *start = body;
         bool has_media = m->media_kind == 1 || m->media_kind == 2;
         bool sticker = m->media_kind == 2;
+        bool video = m->media_kind == 1 && (live.history[i].mine & 128);
         bool voice_message = m->media_kind == 3;
         int slot = (int)m->preview_slot - 1;
         bool has_preview = slot >= 0 && slot < VIEW_MEDIA_SLOTS && media_ready[slot] &&
                            live_media[slot*VIEW_MEDIA_STRIDE];
-        if (has_media && !sticker && !strncmp(m->text, "[Image]", 7)) {
+        if (has_media && !sticker && !strncmp(m->text, video ? "[Video]" : "[Image]", 7)) {
             start = m->text + 7;
             while (*start == ' ') ++start;
         } else if (has_media && sticker) {
@@ -464,7 +465,12 @@ static void top_screen(void) {
                 C2D_DrawImageAt(image, left, text_y+2, 0, NULL, scale, scale);
             } else {
                 rounded(left, text_y+2, media_side, media_side, 6, background);
-                centered(left, text_y+media_side/2-8, media_side, sticker ? tr("Sticker") : tr("Image"), muted, .43f);
+                if (!video) centered(left, text_y+media_side/2-8, media_side, sticker ? tr("Sticker") : tr("Image"), muted, .43f);
+            }
+            if (video) {
+                int cx = left + media_side/2, cy = text_y + 2 + media_side/2;
+                C2D_DrawCircleSolid(cx,cy,0,13,C2D_Color32(0,0,0,175));
+                C2D_DrawTriangle(cx-4,cy-7,cx-4,cy+7,cx+7,cy,0xffffffff,0xffffffff,0xffffffff,0);
             }
             text_y += media_side + 6;
         }

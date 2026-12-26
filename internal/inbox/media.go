@@ -6,6 +6,8 @@ import (
 	"errors"
 )
 
+const VideoKind = 4
+
 const MediaSchema = `CREATE TABLE IF NOT EXISTS ui_media (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,kind INTEGER NOT NULL,descriptor BLOB,embedded BLOB,preview BLOB,checked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,jid,id));
 CREATE INDEX IF NOT EXISTS ui_media_kind_by_chat ON ui_media(account,jid,kind);
 CREATE TABLE IF NOT EXISTS ui_sticker_previews (account TEXT NOT NULL,hash BLOB NOT NULL,pixels BLOB NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,hash));` + stickerCacheSchema

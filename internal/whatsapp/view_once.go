@@ -45,7 +45,7 @@ func (o *OncePhotos) Remember(e *events.Message) {
 }
 
 func isViewOnce(e *events.Message) bool {
-	return e.IsViewOnce || e.Message.GetImageMessage().GetViewOnce()
+	return e.IsViewOnce || e.Message.GetImageMessage().GetViewOnce() || e.Message.GetVideoMessage().GetViewOnce()
 }
 
 func (o *OncePhotos) Available(id string) bool {

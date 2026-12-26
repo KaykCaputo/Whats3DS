@@ -74,6 +74,9 @@ func body(m *waE2E.Message) string {
 		return "[Image] " + t.GetCaption()
 	}
 	if t := m.GetVideoMessage(); t != nil {
+		if seconds := t.GetSeconds(); seconds > 0 {
+			return fmt.Sprintf("[Video] %d:%02d %s", seconds/60, seconds%60, t.GetCaption())
+		}
 		return "[Video] " + t.GetCaption()
 	}
 	if audio := m.GetAudioMessage(); audio != nil {

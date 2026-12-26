@@ -803,3 +803,41 @@ INSERT INTO whatsmeow_contacts VALUES('123:4@s.whatsapp.net','222@s.whatsapp.net
 	}
 	check()
 }
+
+func TestVideoPreviewPrivacy(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
+	if _, err = db.Exec(inbox.MediaSchema); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"live", "history", "once", "wrapped", "ephemeral"} {
+		t.Run(mode, func(t *testing.T) {
+			v := &waE2E.VideoMessage{JPEGThumbnail: []byte("preview"), DirectPath: new("/video"), Seconds: new(uint32(65)), ViewOnce: new(mode == "once")}
+			e := &events.Message{Message: &waE2E.Message{VideoMessage: v}, IsViewOnce: mode == "wrapped", IsEphemeral: mode == "ephemeral"}
+			e.Info.Chat = types.NewJID("456", types.DefaultUserServer)
+			e.Info.ID = mode
+			if err := captureMedia(ctx, s, db, e, mode == "history"); err != nil {
+				t.Fatal(err)
+			}
+			m, err := s.Media(ctx, inbox.MediaKey{JID: e.Info.Chat.String(), ID: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "live" && mode != "history" {
+				if m.Kind != 0 {
+					t.Fatal("private video persisted")
+				}
+				return
+			}
+			var got waE2E.VideoMessage
+			if m.Kind != inbox.VideoKind || string(m.Embedded) != "preview" || proto.Unmarshal(m.Descriptor, &got) != nil || got.GetDirectPath() != "/video" || len(got.GetJPEGThumbnail()) != 0 {
+				t.Fatal("video descriptor or preview missing")
+			}
+		})
+	}
+}
