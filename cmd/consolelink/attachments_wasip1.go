@@ -70,6 +70,7 @@ const (
 	attachSending
 	attachStickers
 	attachCamera
+	attachSound
 )
 
 //go:wasmimport ctr attachvoice
@@ -657,10 +658,20 @@ func (a *attachments) togglePlayer() {
 	}
 }
 
-func (a *attachments) photoName() {
+func (a *attachments) fileName() {
 	var name [96]byte
 	n := attachmentRead(3, &name[0], uint32(len(name)))
 	a.label = string(name[:n])
+	if a.mode == attachSound {
+		data := readAttachment(1)
+		a.seconds = whatsapp.SoundSeconds(data)
+		clear(data)
+		if a.seconds == 0 {
+			a.label = "Could not open this file"
+		} else {
+			a.label = fmt.Sprintf("%s   %ds", a.label, a.seconds)
+		}
+	}
 }
 
 func (a *attachments) close() {
@@ -731,9 +742,20 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 			break
 		}
 		a.mode = attachFiles
-		a.photoName()
+		a.fileName()
 		a.loadThumbnails()
 		a.preview(ctx)
+	case 15:
+		if a.mode != attachMenu {
+			break
+		}
+		if attachmentCommand(15) == 0 {
+			a.close()
+			a.label = "No 3DS Sound recordings on SD"
+			break
+		}
+		a.kind, a.mode, a.seconds = whatsapp.SoundAttachment, attachSound, 0
+		a.fileName()
 	case 10:
 		a.camera = false
 		a.kind, a.mode = 2, attachStickers
@@ -801,7 +823,10 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 			fallthrough
 		case attachStickers:
 			a.sendSticker(ctx, a.stickerFocus)
-		case attachPreview, attachVoice:
+		case attachPreview, attachVoice, attachSound:
+			if a.mode == attachSound && a.seconds == 0 {
+				break
+			}
 			var data []byte
 			if a.mode != attachVoice {
 				data = readAttachment(1)
@@ -854,7 +879,10 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 		} else {
 			attachmentCommand(3)
 		}
-		a.photoName()
+		a.fileName()
+		if a.mode == attachSound {
+			break
+		}
 		nativeViewer(nil, 0, 0, 0)
 		if a.kind == 1 {
 			a.mode = attachFiles

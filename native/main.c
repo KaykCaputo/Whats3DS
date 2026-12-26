@@ -515,8 +515,9 @@ enum {
 
 static void attachment_screen(void) {
     if (live.attachment==ATTACH_MENU) {
-        button(10,0,130,tr("Emojis"),true);
-        button(144,0,130,tr("Stickers"),false);
+        button(4,0,78,tr("Emojis"),true);
+        button(82,0,96,tr("Stickers"),false);
+        button(178,0,100,tr("3DS Sound"),false);
         C2D_DrawLine(288,14,ink,302,28,ink,2,0);
         C2D_DrawLine(302,14,ink,288,28,ink,2,0);
         if (!emoji_ready) {
@@ -541,6 +542,7 @@ static void attachment_screen(void) {
     switch(live.attachment) {
     case ATTACH_FILES: case ATTACH_PREVIEW:
         title=live.media_flags & CAMERA_PHOTO ? tr("Review photo") : tr("Choose a photo"); break;
+    case ATTACH_SOUND: title=tr("Nintendo 3DS Sound"); break;
     case ATTACH_CAMERA: title=tr("Camera"); break;
     case ATTACH_STICKERS: title=tr("Stickers"); break;
     case ATTACH_RECORDING: title=tr("Recording"); break;
@@ -604,21 +606,32 @@ static void attachment_screen(void) {
         button(172, 188, 136, tr("Send"), true);
         return;
     }
-    if (live.attachment == ATTACH_FILES || live.attachment == ATTACH_PREVIEW) {
-        for (int tile = 0; tile < 3; ++tile) {
-            int x = 8 + tile * 102;
-            bool present = media_ready[tile] && live_media[tile * VIEW_MEDIA_STRIDE];
-            rounded(x,42,96,83,tile==1?7:5,tile==1?accent:surface);
-            if (present) {
-                C2D_Image thumbnail = {&media_tex[tile], &media_sub};
-                C2D_DrawImageAt(thumbnail,x+16,51,0,NULL,1.33f,1.33f);
+    if (live.attachment == ATTACH_SOUND || live.attachment == ATTACH_FILES || live.attachment == ATTACH_PREVIEW) {
+        if (live.attachment == ATTACH_SOUND) {
+            rounded(8,44,302,88,8,surface);
+            C2D_DrawCircleSolid(46,88,0,23,accent);
+            box(49,75,3,22,background);
+            box(52,75,6,4,background);
+            C2D_DrawCircleSolid(44,96,0,6,background);
+            label(82,62,tr("SD"),muted,.48f);
+            bounded_label(82,85,218,status,ink,.56f);
+        } else {
+            for (int tile = 0; tile < 3; ++tile) {
+                int x = 8 + tile * 102;
+                bool present = media_ready[tile] && live_media[tile * VIEW_MEDIA_STRIDE];
+                rounded(x,42,96,83,tile==1?7:5,tile==1?accent:surface);
+                if (present) {
+                    C2D_Image thumbnail = {&media_tex[tile], &media_sub};
+                    C2D_DrawImageAt(thumbnail,x+16,51,0,NULL,1.33f,1.33f);
+                }
             }
+            if (*status) label(12,124,status,muted,.48f);
         }
-        if (*status) label(12,124,status,muted,.48f);
         button(8,145,138,tr("Previous"),false);
         button(182,145,128,tr("Next"),false);
         button(8,188,138,tr("Cancel"),false);
-        button(182,188,128,tr("Send"),true);
+        if (live.attachment != ATTACH_SOUND || strcmp(live.status,"Could not open this file"))
+            button(182,188,128,tr("Send"),true);
         return;
     }
     if (live.attachment == ATTACH_RECORDING || live.attachment == ATTACH_VOICE) {
@@ -646,7 +659,8 @@ static uint32_t attachment_input(uint32_t keys,int x,int y) {
     if(keys&KEY_B)return ATTACH_ACTION|6;
     if (live.attachment==ATTACH_MENU) {
         if(touch&&y<44&&x>=278)return ATTACH_ACTION|6;
-        if(touch&&y<44&&x>=144)return ATTACH_ACTION|10;
+        if(touch&&y<44&&x>=178)return ATTACH_ACTION|15;
+        if(touch&&y<44&&x>=82)return ATTACH_ACTION|10;
         if((keys&KEY_LEFT) || (touch&&y>=194&&x<110)) {
             if(emoji_page>0)emoji_page--;
         } else if((keys&KEY_RIGHT) || (touch&&y>=194&&x>210)) {
@@ -709,10 +723,10 @@ static uint32_t attachment_input(uint32_t keys,int x,int y) {
         if ((keys & KEY_A) || (touch && y>=188 && x>=160)) return ATTACH_ACTION|5;
         return 0;
     }
-    if(live.attachment==ATTACH_FILES || live.attachment==ATTACH_PREVIEW) {
+    if(live.attachment==ATTACH_SOUND || live.attachment==ATTACH_FILES || live.attachment==ATTACH_PREVIEW) {
         if((keys&KEY_LEFT)||(touch&&y>=145&&y<188&&x<160))return ATTACH_ACTION|8;
         if((keys&KEY_RIGHT)||(touch&&y>=145&&y<188&&x>=160))return ATTACH_ACTION|7;
-        if(touch&&y>=42&&y<127) {
+        if(live.attachment!=ATTACH_SOUND && touch&&y>=42&&y<127) {
             if(x<106)return ATTACH_ACTION|8;
             if(x>=212)return ATTACH_ACTION|7;
         }

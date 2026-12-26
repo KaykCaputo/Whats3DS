@@ -28,7 +28,7 @@ import (
 
 const voiceMax = 512 << 10
 
-// SendAttachment uploads the selected photo, voice message, or sticker and saves the sent message.
+// SendAttachment uploads the selected photo, audio, voice message, or sticker and saves the sent message.
 func SendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, caption string, kind int, seconds uint32, data []byte) error {
 	return sendAttachment(ctx, c, s, jid, caption, kind, seconds, data, nil)
 }
@@ -45,7 +45,13 @@ func sendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid
 	}
 	mediaType := whatsmeow.MediaImage
 	var cfg image.Config
-	if kind == 3 {
+	if kind == SoundAttachment {
+		seconds = SoundSeconds(data)
+		if seconds == 0 {
+			return errors.New("invalid 3DS Sound recording")
+		}
+		mediaType = whatsmeow.MediaAudio
+	} else if kind == 3 {
 		if len(data) > voiceMax {
 			return errors.New("invalid voice recording")
 		}
@@ -73,6 +79,12 @@ func sendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid
 	}
 	msg := &waE2E.Message{}
 	switch kind {
+	case SoundAttachment:
+		msg.AudioMessage = &waE2E.AudioMessage{
+			URL: &upload.URL, DirectPath: &upload.DirectPath, FileLength: &upload.FileLength,
+			MediaKey: upload.MediaKey, FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
+			Mimetype: new("audio/mp4"), PTT: new(false), Seconds: &seconds,
+		}
 	case 1:
 		msg.ImageMessage = &waE2E.ImageMessage{
 			URL: &upload.URL, DirectPath: &upload.DirectPath, FileLength: &upload.FileLength,

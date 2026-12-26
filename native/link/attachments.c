@@ -52,7 +52,10 @@ static int recent_first(const void *left,const void *right) {
     if(a->stamp!=b->stamp)return a->stamp>b->stamp?-1:1;
     return strcmp(b->path,a->path);
 }
-static void scan(const char *path,bool descend,bool stickers) {
+enum Gallery { Photos, Stickers, Sounds };
+static const char sound_root[] = "sdmc:/Nintendo 3DS/private/00020500/voice/";
+static enum Gallery gallery_type;
+static void scan(const char *path,bool descend) {
     DIR *dir=opendir(path);
     if(!dir)return;
     for(struct dirent *entry; (entry=readdir(dir));) {
@@ -62,13 +65,14 @@ static void scan(const char *path,bool descend,bool stickers) {
         if(n<0 || (size_t)n>=sizeof item.path)continue;
         struct stat st;
         if(stat(item.path,&st)!=0)continue;
-        if(S_ISDIR(st.st_mode) && descend)scan(item.path,false,stickers);
+        if(S_ISDIR(st.st_mode) && descend)scan(item.path,false);
         const char *dot=strrchr(entry->d_name,'.');
-        if(!S_ISREG(st.st_mode) || st.st_size<2 || st.st_size>(stickers?voice_limit:photo_limit) ||
-           (stickers?(!dot || strcasecmp(dot,".webp")!=0):!jpeg_name(entry->d_name)))continue;
+        if(!S_ISREG(st.st_mode) || st.st_size<2 || st.st_size>(gallery_type==Photos?photo_limit:voice_limit))continue;
+        if(gallery_type==Photos ? !jpeg_name(entry->d_name) :
+           (!dot || strcasecmp(dot,gallery_type==Sounds?".m4a":".webp")!=0))continue;
         item.size=st.st_size;
         item.stamp=st.st_mtime;
-        if(count<(stickers?sticker_count:photo_count))photos[count++]=item;
+        if(count<(gallery_type==Photos?photo_count:sticker_count))photos[count++]=item;
         else {
             unsigned oldest=0;
             for(unsigned i=1;i<count;i++)if(recent_first(&photos[i],&photos[oldest])>0)oldest=i;
@@ -77,14 +81,21 @@ static void scan(const char *path,bool descend,bool stickers) {
     }
     closedir(dir);
 }
-static void gallery(bool stickers) {
+static void gallery(enum Gallery type) {
+    gallery_type=type;
     count=selected=0;
-    if(stickers) {
-        scan("sdmc:/3ds/whats3ds/stickers",true,true);
+    if(type==Sounds) {
+        for(unsigned page=1;page<=10;page++) {
+            char path[sizeof sound_root+2];
+            snprintf(path,sizeof path,"%s%02u",sound_root,page);
+            scan(path,false);
+        }
+    } else if(type==Stickers) {
+        scan("sdmc:/3ds/whats3ds/stickers",true);
     }
     else {
-        scan("sdmc:/DCIM",true,false);
-        scan("sdmc:/3ds/whats3ds/photos",false,false);
+        scan("sdmc:/DCIM",true);
+        scan("sdmc:/3ds/whats3ds/photos",false);
     }
     qsort(photos,count,sizeof *photos,recent_first);
 }
@@ -419,7 +430,7 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     (void)i;
     if(command >= 0x100 && command-0x100 < count){selected=command-0x100;return count;}
     switch(command) {
-    case 1: gallery(false); return count;
+    case 1: gallery(Photos); return count;
     case 2: if(count)selected=(selected+1)%count; return count;
     case 3: if(count)selected=(selected+count-1)%count; return count;
     case 4: case 11:
@@ -430,6 +441,7 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
         return state;
     }
     case 14: return capture_photo();
+    case 15: gallery(Sounds); return count;
     case 5: {
         link_clear_attachment();
         if (!mic_memory) return 0;
@@ -468,7 +480,7 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     case 10: collect_samples(); return recording_length;
     case 7: link_clear_attachment(); return 1;
     case 8: stop_playback(); return 1;
-    case 9: gallery(true); return count;
+    case 9: gallery(Stickers); return count;
     case 12: return toggle_playback();
     default: return 0;
     }
@@ -510,7 +522,7 @@ U32 i3_ctr10_attachread(wasmModuleInstance *i,U32 kind,U32 ptr,U32 size) {
     }
     const Photo *photo=&photos[photo_index];
     if(kind==3) {
-        const char *name=strrchr(photo->path,'/')+1;
+        const char *name=gallery_type==Sounds ? photo->path+strlen(sound_root) : strrchr(photo->path,'/')+1;
         if(!ptr || size<1)return 0;
         size_t n=strlen(name);
         if(n>=size)n=size-1;

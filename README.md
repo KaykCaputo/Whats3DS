@@ -97,6 +97,8 @@ Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated s
 
 Tap the camera icon to open the viewfinder. Choose the front or rear camera, then tap **Take photo** or press **A**. You can take a picture and send it without leaving the app.
 
+To send a Nintendo 3DS Sound recording, save it to an SD card page in Nintendo 3DS Sound. In a chat, tap the smiley face, then **3DS Sound**. Use **Left/Right** to browse newest first, **A** to send, or **B** to cancel. The picker shows the page, filename, and duration. Whats3DS sends the original M4A as an audio file. Local playback is limited to Opus voice messages.
+
 Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
 
 Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.

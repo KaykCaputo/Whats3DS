@@ -9,10 +9,18 @@ const wasi = new WASI({ version: 'preview1', args: [binary, ...args], env });
 const module = await WebAssembly.compile(await readFile(binary));
 const ctr = {};
 let instance;
+const sound = mockHardware ? await readFile(new URL('../internal/whatsapp/testdata/silence.m4a', import.meta.url)) : null;
+let soundIndex = -1;
 let cameraPolls = 0;
 let updateBytes = 0;
 const mocks = {
   attachcmd(command) {
+    if (command === 15) {
+      soundIndex = 0;
+      return 2;
+    }
+    if (command === 7 || command === 1) soundIndex = -1;
+    if (soundIndex >= 0 && (command === 2 || command === 3)) soundIndex ^= 1;
     if (command === 4 || command === 11) {
       cameraPolls = 0;
       return 1;
@@ -24,7 +32,8 @@ const mocks = {
     throw new Error('Unexpected attachment command: ' + command);
   },
   attachread(kind, ptr, size) {
-    const data = kind === 3 ? new TextEncoder().encode('photo.jpg')
+    const data = kind === 3 ? new TextEncoder().encode(soundIndex < 0 ? 'photo.jpg' : '01/V13303.m4a')
+      : kind === 1 && soundIndex === 0 ? sound
       : kind >= 4 ? new Uint8Array(48 * 48 * 4)
       : kind === 1 ? Uint8Array.of(255, 216, 255, 217) : Uint8Array.of(79, 103, 103, 83);
     if (size !== 0) {

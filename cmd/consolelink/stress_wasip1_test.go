@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"whats3ds/internal/inbox"
+	"whats3ds/internal/whatsapp"
 )
 
 func TestStressMediaQueueWithCancellation(t *testing.T) {
@@ -136,7 +137,7 @@ func TestStressMockedHardware(t *testing.T) {
 		t.Helper()
 		select {
 		case job := <-a.jobs:
-			if job.kind != kind || kind == 3 && job.seconds != seconds || job.chat != chat || (len(job.data) != 0) != (kind != 3) {
+			if job.kind != kind || (kind == 3 || kind == whatsapp.SoundAttachment) && job.seconds != seconds || job.chat != chat || (len(job.data) != 0) != (kind != 3) {
 				t.Fatalf("queued wrong attachment: kind=%d seconds=%d eligible=%t", job.kind, job.seconds, len(job.data) > 0)
 			}
 			clear(job.data)
@@ -146,6 +147,25 @@ func TestStressMockedHardware(t *testing.T) {
 		if kind != 2 {
 			a.close()
 		}
+	}
+	action(1)
+	action(15)
+	if a.mode != attachSound || a.label != "01/V13303.m4a   2s" {
+		t.Fatalf("sound picker mode %d, label %q", a.mode, a.label)
+	}
+	action(7)
+	action(5)
+	if a.mode != attachSound || len(a.jobs) != 0 {
+		t.Fatal("invalid file entered send queue")
+	}
+	action(8)
+	action(5)
+	checkJob(whatsapp.SoundAttachment, 2)
+	action(1)
+	action(15)
+	action(6)
+	if a.mode != attachClosed || len(a.jobs) != 0 {
+		t.Fatal("cancel did not close sound picker")
 	}
 	for range 48 {
 		action(3)
