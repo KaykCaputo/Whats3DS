@@ -94,6 +94,17 @@ if [ ! -f "$webp/configure" ]; then
     printf '%s  %s\n' e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564 "$webp.tar.gz" | sha256sum -c -
     tar -xzf "$webp.tar.gz" -C "$tools"
 fi
+ffmpeg="$tools/ffmpeg-8.1.4"
+if ! cmp -s scripts/ffmpeg-console.patch "$ffmpeg/.console.patch"; then
+    if [ ! -f "$ffmpeg.tar.xz" ]; then
+        curl -fsSL https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -o "$ffmpeg.tar.xz.next"
+        mv "$ffmpeg.tar.xz.next" "$ffmpeg.tar.xz"
+    fi
+    printf '%s  %s\n' 8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac "$ffmpeg.tar.xz" | sha256sum -c -
+    tar -xJf "$ffmpeg.tar.xz" -C "$tools"
+    patch -d "$ffmpeg" -p1 --batch < scripts/ffmpeg-console.patch
+    cp scripts/ffmpeg-console.patch "$ffmpeg/.console.patch"
+fi
 if [ "${DOCKER_SUDO:-0}" = 1 ]; then
     set -- sudo docker
 else

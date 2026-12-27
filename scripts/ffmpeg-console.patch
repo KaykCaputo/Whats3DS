@@ -1,0 +1,35 @@
+--- a/libavutil/tx.c
++++ b/libavutil/tx.c
+@@ -341,4 +341,2 @@
+     ff_tx_codelet_list_float_c,
+-    ff_tx_codelet_list_double_c,
+-    ff_tx_codelet_list_int32_c,
+     ff_tx_null_list,
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -526,5 +526 @@
+-    pic->needs_fg =
+-        h->sei.common.film_grain_characteristics &&
+-        h->sei.common.film_grain_characteristics->present &&
+-        !h->avctx->hwaccel &&
+-        !(h->avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
++    pic->needs_fg = 0;
+--- a/libavcodec/h264_picture.c
++++ b/libavcodec/h264_picture.c
+@@ -212,16 +212,2 @@
+                    "hardware accelerator failed to decode picture\n");
+-    } else if (!in_setup && cur->needs_fg && (!FIELD_PICTURE(h) || !h->first_field)) {
+-        const AVFrameSideData *sd = av_frame_get_side_data(cur->f, AV_FRAME_DATA_FILM_GRAIN_PARAMS);
+-
+-        err = AVERROR_INVALIDDATA;
+-        if (sd) // a decoding error may have happened before the side data could be allocated
+-            err = ff_h274_apply_film_grain(cur->f_grain, cur->f,
+-                                           (AVFilmGrainParams *) sd->data);
+-        if (err < 0) {
+-            av_log(h->avctx, AV_LOG_WARNING, "Failed synthesizing film "
+-                   "grain, ignoring: %s\n", av_err2str(err));
+-            /* other threads may already hold a reference with needs_fg set,
+-             * so output the decoded picture through the grain buffer */
+-            err = av_frame_copy(cur->f_grain, cur->f);
+-        }
+     }

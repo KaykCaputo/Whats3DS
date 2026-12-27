@@ -1,6 +1,7 @@
 #include "bridge.h"
 #include "view.h"
 #include "video_file.h"
+#include "video.h"
 #include <errno.h>
 #include <sys/stat.h>
 #include <3ds.h>
@@ -20,6 +21,7 @@ static void cancel_copy(void) {
 }
 
 void link_discard_video(void) {
+    link_video_stop();
     cancel_copy();
     if (video_spool >= 0) close(video_spool);
     video_spool = -1;
@@ -82,6 +84,8 @@ U32 i3_ctr9_mediafile(wasmModuleInstance *i, U32 op, U32 ptr, U32 size, U32 posi
             return video_ready ? 0 : UINT32_MAX;
         case 6: return copy_video();
         case 7: cancel_copy(); return 0;
+        case 8: case 9: case 10:
+            return video_ready ? link_video_control(op-8) : VIDEO_STOPPED;
         default: if (op > 3) return UINT32_MAX;
         }
     }

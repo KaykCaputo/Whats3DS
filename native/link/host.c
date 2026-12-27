@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include "bridge.h"
 #include "video_file.h"
+#include "video.h"
 #include "view.h"
 #include "language.h"
 #include <3ds.h>
@@ -224,6 +225,7 @@ static void ui_suspend(APT_HookType event, void *user) {
     (void)user;
     if (event != APTHOOK_ONSUSPEND && event != APTHOOK_ONSLEEP) return;
     LightLock_Lock(&ui_lock);
+    link_video_pause();
     ui_paused = true;
     LightLock_Unlock(&ui_lock);
 }
@@ -808,6 +810,7 @@ static int link_session(void) {
         else if (!storage) message = "Not enough memory for conversation storage.";
         link_record_stderr(message, strlen(message));
     }
+    link_video_stop();
     system_closing = aptShouldClose();
     if (ui_thread) {
         if (graphics_active) aptUnhook(&ui_apt_hook);
