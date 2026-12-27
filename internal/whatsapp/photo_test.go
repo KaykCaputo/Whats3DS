@@ -279,3 +279,75 @@ func TestStickerUsesSignedDirectPathAfterExpiredURL(t *testing.T) {
 		t.Fatalf("downloaded %q with %d requests, err %v", got, requests, err)
 	}
 }
+
+func TestVideoDownload(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := inbox.MediaKey{JID: "456@s.whatsapp.net", ID: "video"}
+	if err := s.Save(ctx, db, inbox.Message{JID: key.JID, ID: key.ID, Stamp: time.Now().Unix(), Body: "[Video]"}, false); err != nil {
+		t.Fatal(err)
+	}
+	original := append([]byte("\x00\x00\x00\x18ftypisom"), make([]byte, 100000)...)
+	mediaKey := bytes.Repeat([]byte{42}, 32)
+	encrypted := encryptTestMedia(t, original, mediaKey, whatsmeow.MediaVideo)
+	hash, encHash := sha256.Sum256(original), sha256.Sum256(encrypted)
+	for _, name := range []string{"valid", "corrupt", "too large", "view once", "wrong length"} {
+		t.Run(name, func(t *testing.T) {
+			v := &waE2E.VideoMessage{URL: new("https://media.example.whatsapp.net/video.enc"), FileLength: new(uint64(len(original))), MediaKey: mediaKey, FileSHA256: hash[:], FileEncSHA256: encHash[:]}
+			body := bytes.Clone(encrypted)
+			switch name {
+			case "too large":
+				v.FileLength = new(uint64(VideoMax + 1))
+			case "view once":
+				v.ViewOnce = new(true)
+			case "corrupt":
+				body[0] ^= 1
+			case "wrong length":
+				v.FileLength = new(uint64(1))
+			}
+			raw, err := proto.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.SaveMedia(ctx, db, key, inbox.Media{Kind: inbox.VideoKind, Descriptor: raw}); err != nil {
+				t.Fatal(err)
+			}
+			c := NewClient(&store.Device{}, &http.Client{Transport: MediaBudgetTransport{Base: photoTransport(func(r *http.Request) (*http.Response, error) {
+				if name == "view once" || name == "too large" {
+					t.Fatal("unexpected download")
+				}
+				return &http.Response{StatusCode: 200, ContentLength: -1, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			})}})
+			f, err := os.CreateTemp(t.TempDir(), "video")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			err = DownloadVideoToFile(ctx, c, s, key, f)
+			if name != "valid" {
+				if err == nil {
+					t.Fatal("invalid video accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(f.Name())
+			if err != nil || !bytes.Equal(got, original) {
+				t.Fatal("incorrect video content")
+			}
+		})
+	}
+}

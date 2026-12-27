@@ -1,5 +1,6 @@
 #include <unistd.h>
 #include "bridge.h"
+#include "video_file.h"
 #include "view.h"
 #include "language.h"
 #include <3ds.h>
@@ -762,7 +763,8 @@ static int link_session(void) {
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/whats3ds", 0777);
     language_load();
-    unlink("sdmc:/3ds/whats3ds/video.tmp");
+    unlink(VIDEO_PATH);
+    unlink(VIDEO_PART);
     unlink("sdmc:/3ds/whats3ds/media.tmp");
     unlink("sdmc:/3ds/whats3ds/history.tmp");
     unlink("sdmc:/3ds/whats3ds/recording.tmp");
@@ -827,6 +829,7 @@ static int link_session(void) {
         link_clear_attachment();
         link_release_microphone();
     }
+    link_discard_video();
     link_shutdown_db();
     bool tls_stopped = link_shutdown_tls(system_closing ? 1000000000ULL : UINT64_MAX);
     if (system_closing) {

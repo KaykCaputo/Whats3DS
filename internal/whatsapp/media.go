@@ -409,19 +409,25 @@ func DownloadPhotoToFile(ctx context.Context, c *whatsmeow.Client, s inbox.Store
 	return err
 }
 
-func downloadVerifiedFile(ctx context.Context, c *whatsmeow.Client, photo *waE2E.ImageMessage, file whatsmeow.File) error {
-	if !trustedMediaURL(photo.GetURL()) {
-		return c.DownloadToFile(ctx, photo, file)
+func downloadVerifiedFile(ctx context.Context, c *whatsmeow.Client, media interface {
+	whatsmeow.DownloadableMessage
+	GetURL() string
+}, file whatsmeow.File) error {
+	if !trustedMediaURL(media.GetURL()) {
+		return c.DownloadToFile(ctx, media, file)
 	}
-	err := c.DangerousInternals().DownloadAndDecryptToFile(ctx, photo.GetURL(), photo.GetMediaKey(),
-		whatsmeow.MediaImage, photo.GetFileEncSHA256(), photo.GetFileSHA256(), file)
-	if err == nil || ctx.Err() != nil || errors.Is(err, errMediaBudget) || photo.GetDirectPath() == "" {
+	err := c.DangerousInternals().DownloadAndDecryptToFile(ctx, media.GetURL(), media.GetMediaKey(),
+		whatsmeow.GetMediaType(media), media.GetFileEncSHA256(), media.GetFileSHA256(), file)
+	if err == nil || ctx.Err() != nil || errors.Is(err, errMediaBudget) || media.GetDirectPath() == "" {
 		return err
 	}
 	if resetErr := file.Truncate(0); resetErr != nil {
 		return errors.Join(err, resetErr)
 	}
-	return c.DownloadToFile(ctx, photo, file)
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return c.DownloadToFile(ctx, media, file)
 }
 
 func photoSourceMissing(err error) bool {

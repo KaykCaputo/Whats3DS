@@ -34,12 +34,16 @@ const mediaFileLimit = (8 << 20) + 64
 type mediaFile struct {
 	ctx       context.Context
 	history   bool
+	video     bool
 	pos, size int64
 }
 
 const historyFileFlag = 0x100
 
 func (f *mediaFile) operation(op uint32, p *byte, size, off uint32) uint32 {
+	if f.video {
+		op |= videoFileFlag
+	}
 	if f.history {
 		op |= historyFileFlag
 	}
@@ -62,13 +66,16 @@ func (f *mediaFile) transfer(op uint32, p []byte, off int64) (int, error) {
 	if f.history {
 		limit = (3 << 20) + 64
 	}
-	if off < 0 || off > limit || int64(len(p)) > limit-off {
+	if op == mediaRead && off >= f.size && len(p) > 0 {
+		return 0, io.EOF
+	}
+	if off < 0 || off > limit || op == mediaWrite && int64(len(p)) > limit-off {
 		return 0, errors.New("temporary media file exceeds its size limit")
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	n := f.operation(op, unsafe.SliceData(p), uint32(len(p)), uint32(off))
+	n := f.operation(op, unsafe.SliceData(p), uint32(min(int64(len(p)), limit-off)), uint32(off))
 	if n > uint32(len(p)) {
 		return 0, errors.New("SD card I/O failed")
 	}

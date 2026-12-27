@@ -127,12 +127,16 @@ func ViewerFromPreview(data []byte) (ViewerImage, error) {
 }
 
 func (s Store) ImageDescriptor(ctx context.Context, key MediaKey) ([]byte, bool, string, error) {
+	return s.MediaDescriptor(ctx, key, 1)
+}
+
+func (s Store) MediaDescriptor(ctx context.Context, key MediaKey, kind int) ([]byte, bool, string, error) {
 	var descriptor []byte
 	var outgoing bool
 	var sender string
 	err := s.DB.QueryRowContext(ctx, `SELECT p.descriptor,m.outgoing,m.sender_jid FROM ui_messages m
-LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id) AND p.kind=1
+LEFT JOIN ui_media p ON (p.account,p.jid,p.id)=(m.account,m.jid,m.id) AND p.kind=?
 WHERE m.account=? AND m.jid=? AND m.id=?`,
-		s.Account, key.JID, key.ID).Scan(&descriptor, &outgoing, &sender)
+		kind, s.Account, key.JID, key.ID).Scan(&descriptor, &outgoing, &sender)
 	return descriptor, outgoing, sender, err
 }
