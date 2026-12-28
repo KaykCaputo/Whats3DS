@@ -16,6 +16,13 @@ import (
 
 const maxAvatarBytes = 512 << 10
 
+func AvatarDue(photo []byte, checked, now int64) bool {
+	if len(photo) > 0 {
+		return now-checked >= 24*3600
+	}
+	return now-checked >= 3600
+}
+
 func RefreshAvatar(ctx context.Context, c *whatsmeow.Client, httpClient *http.Client, s inbox.Store, jid string) error {
 	_, checked, err := s.Avatar(ctx, jid)
 	if err != nil {

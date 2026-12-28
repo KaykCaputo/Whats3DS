@@ -74,3 +74,12 @@ func TestVideoSnapshot(t *testing.T) {
 		t.Fatal("native video state offset mismatch")
 	}
 }
+
+func TestReuseSnapshotClearsPreviousData(t *testing.T) {
+	packet := bytes.Repeat([]byte{0xff}, ViewSize)
+	view := View{Selected: -1, Status: "Connected"}
+	view.EncodeInto(packet)
+	if !bytes.Equal(packet, view.Encode()) {
+		t.Fatal("stale text or flags after reusing the view buffer")
+	}
+}

@@ -56,7 +56,7 @@ const (
 	updateSkip   = 2
 )
 
-const updateCheckInterval = 30 * time.Minute
+const updateCheckInterval = 6 * time.Hour
 
 type updateAsset struct {
 	Name   string
@@ -67,12 +67,15 @@ type updateAsset struct {
 }
 
 type updateCheck struct {
-	asset updateAsset
-	err   error
+	asset   updateAsset
+	err     error
+	pending bool
 }
 
 func (check updateCheck) status() string {
 	switch {
+	case check.pending:
+		return "Checking for updates..."
 	case check.err != nil:
 		return "Could not check for updates"
 	case check.asset.Name != "":

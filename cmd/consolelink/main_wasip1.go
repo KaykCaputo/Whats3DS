@@ -23,6 +23,7 @@ import (
 	waSocket "go.mau.fi/whatsmeow/socket"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"whats3ds/internal/inbox"
 	"whats3ds/internal/whatsapp"
@@ -262,31 +263,20 @@ func run() error {
 		DialTLSContext: dialConsoleTLS,
 	}
 	defer transport.CloseIdleConnections()
-	httpClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: transport}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
 		if len(via) == 0 || len(via) >= 5 || req.URL.Scheme != "https" || !(allowedHost(req.URL.Hostname()) || (updateHost(via[0].URL.Hostname()) && updateHost(req.URL.Hostname()))) {
 			return errors.New("unsafe redirect")
 		}
 		return nil
-	}}
-	updateFilename := updatePackageName()
-	update, installing := startupUpdate(ctx, httpClient, updateFilename)
-	transport.CloseIdleConnections()
-	if installing {
-		return nil
 	}
-	if updateFilename != "" {
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			state := resetNetwork()
-			if state > 0 {
-				break
-			}
-			if state < 0 || time.Now().After(deadline) {
-				return errors.New("could not restart Wi-Fi after checking for updates")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
+	httpClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: transport}, CheckRedirect: checkRedirect}
+	photoTransport := transport.Clone()
+	photoTransport.DisableKeepAlives = false
+	photoTransport.MaxConnsPerHost = 1
+	photoTransport.MaxIdleConns = 1
+	photoTransport.IdleConnTimeout = 8 * time.Second
+	defer photoTransport.CloseIdleConnections()
+	photoClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: photoTransport}, CheckRedirect: checkRedirect}
 	sessionStatus("Opening local session database...")
 	db, err := sql.Open("ctr-sqlite", "")
 	if err != nil {
@@ -302,6 +292,27 @@ func run() error {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return fmt.Errorf("load saved device: %w", err)
+	}
+	updateFilename := updatePackageName()
+	update := updateCheck{pending: true}
+	if device.ID == nil && updateFilename != "" {
+		var installing bool
+		update, installing = startupUpdate(ctx, httpClient, updateFilename)
+		transport.CloseIdleConnections()
+		if installing {
+			return nil
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			state := resetNetwork()
+			if state > 0 {
+				break
+			}
+			if state < 0 || time.Now().After(deadline) {
+				return errors.New("could not restart Wi-Fi after checking for updates")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	store.SetOSInfo("Whats3DS", [3]uint32{0, 1, 0})
 	// Keep the first download useful on the original console’s memory budget.
@@ -338,36 +349,36 @@ func run() error {
 	once := &whatsapp.OncePhotos{}
 	handler := whatsapp.AttachInbox(ctx, client, db, once, report)
 	defer func() { cancel(); client.Disconnect(); client.RemoveEventHandler(handler) }()
-	err = whatsapp.ConnectWithStatus(ctx, client, func(code string) error {
-		if code == "" {
-			display(nil, 0)
+	if device.ID == nil {
+		err = whatsapp.ConnectWithStatus(ctx, client, func(code string) error {
+			if code == "" {
+				display(nil, 0)
+				return nil
+			}
+			qr, err := qrcode.New(code, qrcode.Low)
+			if err != nil {
+				return err
+			}
+			grid := qr.Bitmap()
+			bits := make([]byte, len(grid)*len(grid))
+			for y, row := range grid {
+				for x, black := range row {
+					if black {
+						bits[y*len(grid)+x] = 1
+					}
+				}
+			}
+			display(unsafe.SliceData(bits), uint32(len(grid)))
 			return nil
-		}
-		qr, err := qrcode.New(code, qrcode.Low)
+		}, func(message string) error {
+			display(nil, 0)
+			sessionStatus(message)
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		grid := qr.Bitmap()
-		bits := make([]byte, len(grid)*len(grid))
-		for y, row := range grid {
-			for x, black := range row {
-				if black {
-					bits[y*len(grid)+x] = 1
-				}
-			}
-		}
-		display(unsafe.SliceData(bits), uint32(len(grid)))
-		return nil
-	}, func(message string) error {
-		display(nil, 0)
-		sessionStatus(message)
-		return nil
-	})
-	if err != nil {
-		if device.ID == nil || !retryableTLS(err) {
-			return err
-		}
-		fmt.Printf("Opening saved inbox after connection failure: %v\n", err)
+	} else {
 		client.InitialAutoReconnect = true
 		client.AutoReconnectHook = func(err error) bool {
 			fmt.Printf("Reconnect failed: %v\n", err)
@@ -378,9 +389,27 @@ func run() error {
 			}
 			return true
 		}
+		watch := client.AddEventHandler(func(event any) {
+			switch e := event.(type) {
+			case *events.ConnectFailure:
+				report(fmt.Errorf("server rejected login (code %d)", int(e.Reason)))
+			case *events.ClientOutdated:
+				report(errors.New("WhatsApp client version rejected"))
+			case *events.TemporaryBan:
+				report(errors.New("WhatsApp temporarily restricted this device"))
+			case *events.StreamReplaced:
+				report(errors.New("session replaced by another connection"))
+			}
+		})
+		defer client.RemoveEventHandler(watch)
 		go func() {
 			if err := client.ConnectContext(ctx); err != nil && ctx.Err() == nil {
-				report(fmt.Errorf("reconnect: %w", err))
+				var failure connectError
+				if errors.As(err, &failure) {
+					report(failure)
+				} else {
+					report(fmt.Errorf("reconnect: %w", err))
+				}
 			}
 		}()
 	}
@@ -389,7 +418,7 @@ func run() error {
 	}
 	storage.Account = device.ID.String()
 	sessionStatus("Opening conversations...")
-	return workspace(ctx, client, httpClient, storage, once, feed, reports, updateFilename, update)
+	return workspace(ctx, client, httpClient, photoClient, storage, once, feed, reports, updateFilename, update)
 }
 func allowedHost(host string) bool {
 	host = strings.ToLower(host)

@@ -1,5 +1,6 @@
 #include "bridge.h"
 #include "view.h"
+#include "voice_player.h"
 #include <3ds.h>
 #include <dirent.h>
 #include <malloc.h>
@@ -12,7 +13,6 @@
 #include <unistd.h>
 #include <ogg/ogg.h>
 #include <opus/opus.h>
-#include <opus/opusfile.h>
 
 enum { photo_limit=768*1024, voice_limit=512*1024, microphone_bytes=512*1024,
        mic_shared_bytes=0x30000, recorded_voice_limit=64*1024, photo_count=64, sticker_count=256 };
@@ -37,12 +37,6 @@ static unsigned long camera_length;
 static bool mic_open, mic_unsigned;
 static size_t voice_length, recording_length;
 static unsigned mic_read_offset, mic_data_size;
-static int16_t *samples;
-static unsigned playback_channel, playback_frames, playback_offset;
-static uint64_t playback_started;
-static bool playback_paused;
-enum { playback_rate = 16000, playback_max_seconds = 90 };
-
 static bool jpeg_name(const char *name) {
     const char *dot=strrchr(name,'.');
     return dot && (!strcasecmp(dot,".jpg") || !strcasecmp(dot,".jpeg"));
@@ -285,17 +279,9 @@ static void collect_samples(void) {
     mic_read_offset = (mic_read_offset + available) % mic_data_size;
 }
 
-static void stop_playback(void) {
-    if (!samples) return;
-    CSND_SetPlayState(playback_channel, 0);
-    CSND_UpdateInfo(true);
-    csndExit();
-    linearFree(samples);
-    samples = NULL;
-}
 void link_stop_audio(void) {
     stop_recording();
-    stop_playback();
+    voice_player_stop();
 }
 void link_clear_attachment(void) {
     close_camera();
@@ -394,38 +380,6 @@ static U32 encode_recording(void) {
     return (duration+15999)/16000;
 }
 
-static bool play_remaining(void) {
-    if (playback_offset >= playback_frames) return false;
-    Result result = csndPlaySound(playback_channel, SOUND_ONE_SHOT | SOUND_FORMAT_16BIT,
-                                 playback_rate, 1.0f, 0.0f, samples + playback_offset, NULL,
-                                 (playback_frames - playback_offset) * sizeof *samples);
-    if (R_FAILED(result)) {
-        link_diagnostic("Audio start: result=0x%08lx\n", (unsigned long)result);
-        return false;
-    }
-    playback_started = osGetTime();
-    playback_paused = false;
-    return true;
-}
-
-static unsigned playback_position(void) {
-    return playback_offset + (playback_paused ? 0 : (osGetTime() - playback_started) * playback_rate / 1000);
-}
-
-static U32 toggle_playback(void) {
-    if (!samples) return 0;
-    if (playback_paused) {
-        if (play_remaining()) return 1;
-        stop_playback();
-        return 0;
-    }
-    playback_offset = playback_position() & ~1u;
-    CSND_SetPlayState(playback_channel, 0);
-    CSND_UpdateInfo(true);
-    playback_paused = true;
-    return 2;
-}
-
 U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     (void)i;
     if(command >= 0x100 && command-0x100 < count){selected=command-0x100;return count;}
@@ -479,9 +433,9 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     case 6: return encode_recording();
     case 10: collect_samples(); return recording_length;
     case 7: link_clear_attachment(); return 1;
-    case 8: stop_playback(); return 1;
+    case 8: voice_player_stop(); return 1;
     case 9: gallery(Stickers); return count;
-    case 12: return toggle_playback();
+    case 12: return voice_player_toggle();
     default: return 0;
     }
 }
@@ -539,69 +493,12 @@ U32 i3_ctr10_attachread(wasmModuleInstance *i,U32 kind,U32 ptr,U32 size) {
 }
 
 U32 i3_ctr10_voicebegin(wasmModuleInstance *i,U32 ptr,U32 size) {
-    stop_playback();
+    voice_player_stop();
     if (!size || size > voice_limit) return 0;
-    int error;
-    OggOpusFile *player = op_open_memory(link_buffer(i, ptr, size), size, &error);
-    if (!player) {
-        link_diagnostic("Voice decode: opusfile=%d\n", error);
-        return 0;
-    }
-
-    ogg_int64_t total = op_pcm_total(player, -1);
-    if (total <= 0 || total > (ogg_int64_t)48000 * playback_max_seconds) {
-        op_free(player);
-        return 0;
-    }
-    unsigned capacity = ((unsigned)total + 2) / 3;
-    int16_t *pcm = linearAlloc(capacity * sizeof *pcm);
-    if (!pcm) {
-        op_free(player);
-        return 0;
-    }
-
-    unsigned frames = 0, phase = 0;
-    int16_t chunk[1920];
-    int decoded;
-    while ((decoded = op_read_stereo(player, chunk, 1920)) > 0) {
-        for (int n = 0; n < decoded; ++n) {
-            if (phase == 0 && frames < capacity)
-                pcm[frames++] = ((int)chunk[n * 2] + chunk[n * 2 + 1]) / 2;
-            phase = (phase + 1) % 3;
-        }
-    }
-    op_free(player);
-    if (decoded < 0 || !frames) {
-        linearFree(pcm);
-        return 0;
-    }
-
-    Result result = csndInit();
-    if (R_FAILED(result) || !csndChannels) {
-        link_diagnostic("Audio initialize: result=0x%08lx\n", (unsigned long)result);
-        if (R_SUCCEEDED(result)) csndExit();
-        linearFree(pcm);
-        return 0;
-    }
-    playback_channel = __builtin_ctz(csndChannels);
-    playback_frames = frames;
-    playback_offset = 0;
-    samples = pcm;
-    GSPGPU_FlushDataCache(samples, frames * sizeof *samples);
-    if (!play_remaining()) {
-        stop_playback();
-        return 0;
-    }
-    return 1;
+    return voice_player_start(link_buffer(i, ptr, size), size);
 }
 
 U32 i3_ctr9_voicetick(wasmModuleInstance *i) {
     (void)i;
-    if (!samples) return 0;
-    unsigned position = playback_position();
-    if (position >= playback_frames) {
-        stop_playback();
-        return 0;
-    }
-    return 1 + position * 100 / playback_frames;
+    return voice_player_tick();
 }

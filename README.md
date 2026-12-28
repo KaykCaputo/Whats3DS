@@ -110,9 +110,9 @@ Videos are limited to 8 MiB. Playback supports H.264 MP4 with mono or stereo AAC
 
 ## Updates
 
-Whats3DS checks GitHub for updates before linking your phone or opening your chats.
+Whats3DS checks GitHub for updates before linking your phone. Once linked, it opens your chats first and checks a few minutes later.
 
-If a new release is available, choose **Update** to download and install it or **Skip** to keep going. You can also update later from Settings or through Universal-Updater.
+If a new release is available before linking, choose **Update** to download and install it or **Skip** to keep going. Later on, update from Settings or through Universal-Updater.
 
 Reopen Whats3DS after installing. If the console can't install the CIA from the app, use FBI to install `/3ds/whats3ds/update.cia`.
 
@@ -130,7 +130,7 @@ Run `make cia` to also build `build/whats3ds.cia`.
 
 Everything runs on the 3DS itself. Whats3DS uses Whatsmeow to connect directly to WhatsApp as a linked device, with end-to-end encryption for messages. There's no server of mine sitting between your console and WhatsApp.
 
-Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
+Older photo thumbnails are removed as new ones arrive and made again when you scroll back to them. Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
 
 ## Troubleshooting
 

@@ -80,6 +80,12 @@ type View struct {
 
 func (v View) Encode() []byte {
 	b := make([]byte, ViewSize)
+	v.EncodeInto(b)
+	return b
+}
+
+func (v View) EncodeInto(b []byte) {
+	clear(b[:ViewSize])
 	rows, messages := min(len(v.Chats), ViewRows), min(len(v.Messages), ViewMessages)
 	b[0], b[1], b[2] = byte(rows), 255, byte(min(max(v.Filter, 0), 2))
 	if v.Selected >= 0 && v.Selected < rows {
@@ -235,7 +241,6 @@ func (v View) Encode() []byte {
 		b[at+3] = v.StickerUnavailable
 	}
 	b[at+4], b[at+5] = v.StickerCount, v.StickerFocus
-	return b
 }
 
 // PutViewAvatar writes a fixed-size slot. A missing photo is represented by a

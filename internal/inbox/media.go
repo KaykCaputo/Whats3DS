@@ -9,8 +9,25 @@ import (
 const VideoKind = 4
 
 const MediaSchema = `CREATE TABLE IF NOT EXISTS ui_media (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,kind INTEGER NOT NULL,descriptor BLOB,embedded BLOB,preview BLOB,checked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,jid,id));
+CREATE INDEX IF NOT EXISTS ui_media_with_preview ON ui_media(account) WHERE preview IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ui_media_kind_by_chat ON ui_media(account,jid,kind);
 CREATE TABLE IF NOT EXISTS ui_sticker_previews (account TEXT NOT NULL,hash BLOB NOT NULL,pixels BLOB NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,hash));` + stickerCacheSchema
+
+const (
+	keptPreviews = 300
+	trimBatch    = 32
+)
+
+func (s Store) TrimPreviews(ctx context.Context) (more bool, err error) {
+	result, err := s.DB.ExecContext(ctx, `UPDATE ui_media SET preview=NULL,checked=0 WHERE rowid IN (
+SELECT rowid FROM ui_media WHERE account=?1 AND preview IS NOT NULL AND (kind<>?4 OR length(embedded)>0) ORDER BY rowid DESC LIMIT ?2 OFFSET ?3)`,
+		s.Account, trimBatch, keptPreviews, VideoKind)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == trimBatch, err
+}
 
 type MediaKey struct{ JID, ID string }
 type Media struct {
@@ -74,8 +91,8 @@ func (s Store) RetryMedia(ctx context.Context, jid string) error {
 
 func (s Store) CachedPreview(ctx context.Context, key MediaKey) ([]byte, error) {
 	var preview []byte
-	err := s.DB.QueryRowContext(ctx, `SELECT preview FROM ui_media WHERE account=? AND jid=? AND id=?`,
-		s.Account, key.JID, key.ID).Scan(&preview)
+	err := s.DB.QueryRowContext(ctx, `SELECT preview FROM ui_media WHERE account=? AND jid=? AND id=?
+AND length(preview) IN (?,?)`, s.Account, key.JID, key.ID, PreviewBytes, AvatarStride-1).Scan(&preview)
 	return preview, err
 }
 

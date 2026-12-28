@@ -137,6 +137,10 @@ func (h *historyFeed) collectIfNeeded() {
 }
 
 func (h *historyFeed) withPreviewTurn(ctx context.Context, compact, regular func(context.Context) error) error {
+	return h.withTurn(ctx, 4*time.Second, compact, regular)
+}
+
+func (h *historyFeed) withTurn(ctx context.Context, limit time.Duration, compact, regular func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -153,7 +157,7 @@ func (h *historyFeed) withPreviewTurn(ctx context.Context, compact, regular func
 	case h.previewTurn <- done:
 		ok := false
 		if mediaMemoryAvailable(512 << 10) {
-			work, cancel := context.WithTimeout(ctx, 4*time.Second)
+			work, cancel := context.WithTimeout(ctx, limit)
 			ok = compact(work) == nil
 			cancel()
 		}
