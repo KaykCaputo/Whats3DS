@@ -55,3 +55,62 @@ func saveVideo(ctx context.Context) string {
 	videoFile(videoCancelCopy)
 	return "Save cancelled"
 }
+
+const (
+	videoPoll   = 8
+	videoStart  = 9
+	videoToggle = 10
+	videoAction = 0x20000000
+)
+
+const (
+	videoPlaying uint8 = iota + 1
+	videoPaused
+	videoEnded
+	videoUnsupported
+	videoLoading
+)
+
+func (v *photoViewer) canSave() bool {
+	return v.finished && !v.saving && (!v.video || v.verified)
+}
+
+func (v *photoViewer) playback(toggle bool) bool {
+	if !v.video || !v.verified {
+		return false
+	}
+	op := uint32(videoPoll)
+	if toggle {
+		switch v.state {
+		case videoEnded, videoLoading:
+			op = videoStart
+		case videoPlaying, videoPaused:
+			op = videoToggle
+		}
+	}
+	state := uint8(videoFile(op))
+	if state == 0 {
+		state = videoUnsupported
+	}
+	if state == v.state {
+		return false
+	}
+	v.state = state
+	if state == videoUnsupported && !v.saving {
+		v.status = "Can't play. Save to SD."
+	}
+	return true
+}
+
+func videoError(err error) string {
+	switch {
+	case errors.Is(err, whatsapp.ErrVideoTooLarge):
+		return "Video exceeds 8 MiB"
+	case errors.Is(err, whatsapp.ErrInvalidVideo):
+		return "Invalid video file"
+	case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404), errors.Is(err, whatsmeow.ErrNoURLPresent):
+		return "Video unavailable. Ask for a resend."
+	default:
+		return photoStatus(err, false)
+	}
+}

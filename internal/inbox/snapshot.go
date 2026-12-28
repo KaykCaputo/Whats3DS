@@ -23,7 +23,7 @@ const ViewAvatarSize = ViewRows * AvatarStride
 const MediaStride = 1 + PreviewSide*PreviewSide*4
 const ActiveAvatarOffset = ViewAvatarSize + ViewPreviewSlots*MediaStride
 const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+2*ViewSender+ViewQuote+6+2) + 3*121 + 1 + 24 + 48 + 1 + 10
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+2*ViewSender+ViewQuote+6+2) + 3*121 + 1 + 24 + 48 + 2 + 10
 
 type ViewChat struct {
 	Name, Preview, Stamp    string
@@ -75,6 +75,7 @@ type View struct {
 	FrontCamera           bool
 	CameraReady           bool
 	CanSavePhoto          bool
+	VideoState            uint8
 }
 
 func (v View) Encode() []byte {
@@ -183,6 +184,8 @@ func (v View) Encode() []byte {
 	if v.CanUpdate {
 		b[at] = 1
 	}
+	at++
+	b[at] = v.VideoState
 	at++
 	binary.LittleEndian.PutUint32(b[at:], v.TextCursor)
 	at += 4

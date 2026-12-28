@@ -32,6 +32,14 @@ text=re.sub(r'(wasmTableSet\(&i->t0,offset\+\d+,\(wasmFunc\)&f\d+,&i->common\);\
 source.write_text(text)
 header=root/'link.h'
 header.write_text(re.sub(r'^extern const U8\* m4_linkData\d+;\n','',header.read_text(),flags=re.M).replace('#include "w2c2_base.h"','#include "w2c2_base.h"\nwasmMemory *link_memory(U32 pages);\nvoid link_load(wasmMemory *m);\nU32 link_grow(wasmMemory *m,U32 delta);'))
+# link_grow never moves data. Only scalar loads/stores can use the fixed
+# base pointer; size checks and memory.grow must still see the live memory.
+access = re.compile(r'\b([if](?:32|64)_(?:load|store)\w*\()i->m0,')
+instance = 'm4_linkInstance* i = (m4_linkInstance*)instance;'
 for unit in root.glob('m4_link.s*.c'):
-    body=unit.read_text()
-    if 'wasmMemoryGrow(' in body: unit.write_text(body.replace('wasmMemoryGrow(','link_grow('))
+    body = unit.read_text().replace('wasmMemoryGrow(', 'link_grow(')
+    if access.search(body):
+        assert instance in body
+        body = body.replace(instance, instance + '\nwasmMemory local_mem = {.data=i->m0->data};')
+        body = access.sub(r'\1&local_mem,', body)
+    unit.write_text(body)

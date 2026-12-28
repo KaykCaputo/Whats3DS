@@ -3,10 +3,12 @@ package whatsapp
 import (
 	"context"
 	"errors"
+	"io"
+
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
-	"io"
+
 	"whats3ds/internal/inbox"
 )
 

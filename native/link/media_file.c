@@ -3,6 +3,7 @@
 #include "video_file.h"
 #include "video.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <3ds.h>
 #include <fcntl.h>
@@ -12,6 +13,9 @@
 static int video_spool = -1, copy_in = -1, copy_out = -1;
 static off_t video_offset;
 static bool video_ready;
+static atomic_uint downloaded;
+
+unsigned link_video_bytes(void) { return atomic_load(&downloaded); }
 
 static void cancel_copy(void) {
     if (copy_in >= 0) close(copy_in);
@@ -26,6 +30,7 @@ void link_discard_video(void) {
     if (video_spool >= 0) close(video_spool);
     video_spool = -1;
     video_ready = false;
+    atomic_store(&downloaded,0);
     if (unlink(VIDEO_PATH) && errno != ENOENT)
         link_diagnostic("Video cleanup failed: %d\n", errno);
 }
@@ -108,6 +113,8 @@ U32 i3_ctr9_mediafile(wasmModuleInstance *i, U32 op, U32 ptr, U32 size, U32 posi
         void *data = link_buffer(i, ptr, size);
         ssize_t count = op == 1 ? read(*fd, data, size) : write(*fd, data, size);
         *offset = count < 0 ? -1 : (off_t)position + count;
+        if (video && op == 2 && count > 0 && (unsigned)*offset > atomic_load(&downloaded))
+            atomic_store(&downloaded,*offset);
         return count < 0 ? UINT32_MAX : (U32)count;
     }
     case 3:

@@ -111,7 +111,7 @@ wasmMemory *link_memory(U32 pages) {
     link_diagnostic("Native heap=%u bytes; New3DS=%u\n", __ctru_heap_size, (unsigned)new_model);
     // Keep a contiguous block for TLS and media while choosing the WASM
     // limit. A volatile pointer keeps the compiler from eliding the probe.
-    void *volatile headroom = malloc(1280 * 1024);
+    void *volatile headroom = malloc(1664 * 1024);
     if (!headroom) trap(trapAllocationFailed);
     for (size_t n = 0; n < sizeof candidates / sizeof *candidates; ++n) {
         U32 budget = candidates[n];
@@ -240,6 +240,7 @@ static void ui_worker(void *unused) {
     bool have_view=false, drag=false, dirty=false, busy=false;
     int touch_x=0,touch_y=0,drag_y=0;
     bool moved=false;
+    unsigned video_kib = 0;
     u64 repeat_at=0, awaiting_at=0, last_loop=osGetTime();
     while (true) {
         bool stop, available;
@@ -378,6 +379,10 @@ static void ui_worker(void *unused) {
         if (ui_camera_pending && !ui_paused) {
             link_ui_set_camera_frame(ui_camera_frame, ui_camera_width, ui_camera_height);
             ui_camera_pending = false;
+            dirty = true;
+        }
+        if (have_view && view.video_state == VIDEO_LOADING && video_kib != link_video_bytes()/1024) {
+            video_kib = link_video_bytes()/1024;
             dirty = true;
         }
         if (dirty) {
@@ -772,6 +777,9 @@ static int link_session(void) {
     unlink("sdmc:/3ds/whats3ds/recording.tmp");
     diagnostic = fopen("sdmc:/3ds/whats3ds/runtime.log", "wb");
     link_diagnostic("Whats3DS runtime diagnostic\n");
+    u64 program_id = 0;
+    if (R_SUCCEEDED(APT_GetProgramID(&program_id)))
+        link_diagnostic("Program ID=%016llX\n", (unsigned long long)program_id);
     gfxInitDefault();
     gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
     gfxSetDoubleBuffering(GFX_BOTTOM, false);

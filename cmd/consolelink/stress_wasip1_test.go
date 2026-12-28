@@ -267,6 +267,33 @@ func TestStressMockedHardware(t *testing.T) {
 		if viewer.ctx != nil || !errors.Is(work.Err(), context.Canceled) {
 			t.Fatal("viewer close did not cancel pending media")
 		}
+		viewer.open(ctx, key, inbox.ViewerImage{})
+		viewer.video, viewer.state = true, videoLoading
+		viewer.receive(viewerResult{ctx: work})
+		if viewer.canSave() || viewer.state != videoLoading {
+			t.Fatal("stale video became playable")
+		}
+		viewer.receive(viewerResult{ctx: viewer.ctx})
+		if !viewer.canSave() || viewer.state != videoPlaying {
+			t.Fatal("verified video did not start")
+		}
+		if !viewer.playback(true) || viewer.state != videoPaused {
+			t.Fatal("video did not pause")
+		}
+		if saveVideo(viewer.ctx) != "Saved to /3ds/whats3ds/videos" {
+			t.Fatal("video save failed")
+		}
+		viewer.close()
+		if videoFile(videoPoll) != 0 {
+			t.Fatal("video remained open")
+		}
+		viewer.open(ctx, key, inbox.ViewerImage{})
+		viewer.video, viewer.state = true, videoLoading
+		viewer.receive(viewerResult{ctx: viewer.ctx, err: whatsapp.ErrInvalidVideo})
+		if viewer.canSave() || viewer.verified {
+			t.Fatal("unverified video could be exported")
+		}
+		viewer.close()
 	}
 }
 

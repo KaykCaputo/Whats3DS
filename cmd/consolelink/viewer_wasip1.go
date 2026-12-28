@@ -164,9 +164,10 @@ func saveOriginalPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, 
 }
 
 type viewerRequest struct {
-	ctx  context.Context
-	key  inbox.MediaKey
-	save bool
+	ctx   context.Context
+	key   inbox.MediaKey
+	save  bool
+	video bool
 }
 
 type viewerResult struct {
@@ -177,14 +178,16 @@ type viewerResult struct {
 }
 
 type photoViewer struct {
-	target       inbox.MediaKey
-	ctx          context.Context
-	cancel       context.CancelFunc
-	queued       bool
-	previewShown bool
-	finished     bool
-	saving       bool
-	status       string
+	video, verified bool
+	state           uint8
+	target          inbox.MediaKey
+	ctx             context.Context
+	cancel          context.CancelFunc
+	queued          bool
+	previewShown    bool
+	finished        bool
+	saving          bool
+	status          string
 }
 
 func (v *photoViewer) open(parent context.Context, key inbox.MediaKey, preview inbox.ViewerImage) {
@@ -205,6 +208,9 @@ func (v *photoViewer) close() {
 		return
 	}
 	v.cancel()
+	if v.video {
+		videoFile(mediaDiscard)
+	}
 	nativeViewer(nil, 0, 0, 0)
 	*v = photoViewer{}
 }
@@ -221,6 +227,16 @@ func (v *photoViewer) receive(result viewerResult) {
 		return
 	}
 	v.finished = true
+	if v.video {
+		if result.err != nil {
+			v.status = videoError(result.err)
+			return
+		}
+		v.verified = true
+		v.status = ""
+		v.playback(true)
+		return
+	}
 	if result.image.Displayed {
 		v.status = ""
 		if result.image.Preview {

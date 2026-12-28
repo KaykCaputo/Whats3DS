@@ -6,6 +6,7 @@
 #include <string.h>
 #include "link/bridge.h"
 #include "link/view.h"
+#include "link/video.h"
 #include "link/language.h"
 #include "link/texture.h"
 #include "link/emoji.h"
@@ -470,7 +471,7 @@ static void top_screen(void) {
             if (video) {
                 int cx = left + media_side/2, cy = text_y + 2 + media_side/2;
                 C2D_DrawCircleSolid(cx,cy,0,13,C2D_Color32(0,0,0,175));
-                C2D_DrawTriangle(cx-4,cy-7,cx-4,cy+7,cx+7,cy,0xffffffff,0xffffffff,0xffffffff,0);
+                C2D_DrawTriangle(cx-4,cy-7,0xffffffff,cx+7,cy,0xffffffff,cx-4,cy+7,0xffffffff,0);
             }
             text_y += media_side + 6;
         }
@@ -790,8 +791,22 @@ static void lower_screen(void) {
     if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) { search_screen(); return; }
     if(live.attachment){attachment_screen();return;}
     if (live.active_group & 4) {
-        label(12, 8, tr("Photo viewer"), ink, .70f);
-        if (viewer_ready && live.status[0]) bounded_label(12, 40, 296, tr(live.status), muted, .47f);
+        if (live.video_state) {
+            label(12,8,tr("Video viewer"),ink,.70f);
+            if (live.status[0]) bounded_label(12,48,296,tr(live.status),muted,.51f);
+            if (live.video_state == VIDEO_LOADING && !strcmp(live.status,"Downloading video...")) {
+                char amount[32];
+                snprintf(amount,sizeof amount,"%lu KiB",(unsigned long)(link_video_bytes()/1024));
+                centered(0,105,320,amount,ink,.65f);
+            } else if (live.video_state <= VIDEO_ENDED) {
+                const char *action = live.video_state == VIDEO_ENDED ? tr("Replay") :
+                    live.video_state == VIDEO_PAUSED ? tr("Play") : tr("Pause");
+                button(86,98,148,action,false);
+            }
+        } else {
+            label(12, 8, tr("Photo viewer"), ink, .70f);
+            if (viewer_ready && live.status[0]) bounded_label(12, 40, 296, tr(live.status), muted, .47f);
+        }
         rounded(10, 190, 104, 40, 10, tint);
         label(33, 200, tr("Close"), ink, .56f);
         if (live.media_flags & CAN_SAVE_PHOTO) {
@@ -1198,7 +1213,10 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
     if (live.attachment) return attachment_input(keys,x,y);
     if (live.active_group & 4) {
         bool close_touch=(keys & KEY_TOUCH) && x>=10 && x<114 && y>=190 && y<230;
-        if ((live.media_flags & CAN_SAVE_PHOTO) && ((keys & KEY_A) ||
+        if (live.video_state && live.video_state <= VIDEO_ENDED &&
+            ((keys & KEY_A) || ((keys & KEY_TOUCH) && x>=86 && x<234 && y>=98 && y<142)))
+            return 0x20000000;
+        if ((live.media_flags & CAN_SAVE_PHOTO) && ((!live.video_state && (keys & KEY_A)) ||
             ((keys & KEY_TOUCH) && x>=174 && y>=190 && y<234))) return 0x4000000;
         return close_touch || (keys & (KEY_Y | KEY_B)) ? 0x80000 : 0;
     }

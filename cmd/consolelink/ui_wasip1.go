@@ -161,6 +161,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	viewerDone := make(chan viewerResult, 1)
 	var viewer photoViewer
 	var imageTarget, audioTarget inbox.MediaKey
+	var videoTarget bool
 	attachments := attachments{store: s, stickerJobs: make(chan stickerRequest, 1), stickerResults: make(chan stickerResult), jobs: make(chan attachmentJob, 1), results: make(chan attachmentResult, 1)}
 	go attachments.loadStickers(ctx, c, feed)
 	attachmentsStopped := make(chan struct{})
@@ -265,6 +266,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			case request := <-viewerJobs:
 				result := viewerResult{ctx: request.ctx}
 				result.err = feed.withBudget(request.ctx, 90*time.Second, func(work context.Context) error {
+					if request.video {
+						if request.save {
+							result.saveStatus = saveVideo(work)
+							return nil
+						}
+						return downloadVideo(work, c, s, request.key)
+					}
 					if request.save {
 						result.saveStatus = saveOriginalPhoto(work, c, s, request.key)
 						return nil
@@ -873,9 +881,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			viewDirty = true
 		default:
 		}
-		if key == 0x4000000 && viewer.ctx != nil && viewer.finished && !viewer.saving {
+		if viewer.playback(key == videoAction) {
+			viewDirty = true
+		}
+		if key == 0x4000000 && viewer.ctx != nil && viewer.canSave() {
 			select {
-			case viewerJobs <- viewerRequest{ctx: viewer.ctx, key: viewer.target, save: true}:
+			case viewerJobs <- viewerRequest{ctx: viewer.ctx, key: viewer.target, video: viewer.video, save: true}:
 				viewer.saving = true
 				viewer.status = "Saving original to SD..."
 				viewDirty = true
@@ -891,13 +902,19 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			} else if onceTarget != "" && online && !oncePending {
 				onceJobs <- [2]string{selected, onceTarget}
 				oncePending = true
+			} else if videoTarget && attachments.loading {
+				status = "Loading audio..."
 			} else if imageTarget.ID != "" {
 				media, _ := s.Media(ctx, imageTarget)
 				preview, err := inbox.ViewerFromPreview(media.Preview)
-				if err != nil && media.Kind == 1 && len(media.Embedded) > 0 {
+				if err != nil && (media.Kind == 1 || media.Kind == inbox.VideoKind) && len(media.Embedded) > 0 {
 					preview, _ = inbox.DecodeViewer(ctx, media.Embedded, 256*256)
 				}
 				viewer.open(ctx, imageTarget, preview)
+				if videoTarget {
+					attachments.stopPlayer()
+					viewer.video, viewer.state, viewer.status = true, videoLoading, "Downloading video..."
+				}
 				if cancelMedia != nil {
 					cancelMedia()
 				}
@@ -910,7 +927,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if viewer.ctx != nil && !viewer.finished && !viewer.queued {
 			select {
-			case viewerJobs <- viewerRequest{ctx: viewer.ctx, key: viewer.target}:
+			case viewerJobs <- viewerRequest{ctx: viewer.ctx, key: viewer.target, video: viewer.video}:
 				viewer.queued = true
 				viewDirty = true
 			default:
@@ -1209,6 +1226,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			avatarReadAt = time.Time{}
 			previewRetryAt = time.Time{}
 			imageTarget, audioTarget = inbox.MediaKey{}, inbox.MediaKey{}
+			videoTarget = false
 			scopeChanged := layoutChat != selected
 			for row, ch := range chats {
 				stamp := ""
@@ -1358,7 +1376,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 							audioTarget = mediaKey
 						}
 					}
-					if visibleMask&(1<<index) != 0 && entry.MediaKind == 1 {
+					if visibleMask&(1<<index) != 0 && (entry.MediaKind == 1 || entry.MediaKind == inbox.VideoKind) {
+						videoTarget = entry.MediaKind == inbox.VideoKind
 						imageTarget = inbox.MediaKey{JID: selected, ID: m.ID}
 					}
 					if viewer.ctx == nil && oncePreview == nil && slot < inbox.ViewMediaSlots && visibleMask&(1<<index) != 0 && m.HasMedia && (m.Media.Kind <= 2 || m.Media.Kind == inbox.VideoKind) {
@@ -1435,6 +1454,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				view.Status = "Y: Open view-once photo"
 			} else if imageTarget.ID != "" && view.Status == "Connected" {
 				view.Status = "Y: Open photo"
+				if videoTarget {
+					view.Status = "Y: Open video"
+				}
 			}
 			view.AudioAvailable = audioTarget.ID != ""
 			view.AudioPlaying = attachments.playing && !attachments.paused
@@ -1472,7 +1494,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			}
 			if viewer.ctx != nil {
 				view.ViewerOpen = true
-				view.CanSavePhoto = viewer.finished && !viewer.saving
+				view.CanSavePhoto = viewer.canSave()
+				view.VideoState = viewer.state
 				view.Status = viewer.status
 			}
 			if oncePreview != nil {

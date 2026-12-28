@@ -77,7 +77,8 @@ Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
 | Whats3DS keyboard | **A** | Send your message or run your search. |
 | Whats3DS keyboard | **B** | Close the keyboard and keep your draft, or cancel a search. |
 | Chat | **R** | Play or pause a visible voice message or a sticker with sound. |
-| Chat | **Y** | Open a visible photo. Press **Y** or **B** to close it. |
+| Chat | **Y** | Open a visible photo or video. Press **Y** or **B** to close it. |
+| Video viewer | **A** | Pause, resume or replay. Tap **Save to SD** to keep the original. |
 | Photo viewer | **A** | Save the original to your SD card when **Save to SD** is available. |
 | Camera | **A** | Take a photo. Press **A** again to send it. |
 | Voice message | **A** | Stop recording. Press **Y** to listen back or **A** again to send it. |
@@ -103,6 +104,10 @@ Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message
 
 Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
 
+Video messages show a play icon and a thumbnail when available. Press **Y** to download the video and start playback. **B** or **Y** cancels the download or closes the viewer and deletes the temporary video. **Save to SD** keeps a separate copy in `/3ds/whats3ds/videos`. The chat thumbnail stays in your history.
+
+Videos are limited to 8 MiB. Playback supports H.264 MP4 with mono or stereo AAC audio. Try 256×144 on an original 3DS. Higher resolutions can drop frames or exceed available memory. If playback is unavailable, you can still save a verified MP4. The viewer excludes view-once and disappearing videos.
+
 ## Updates
 
 Whats3DS checks GitHub for updates before linking your phone or opening your chats.
@@ -114,6 +119,8 @@ Reopen Whats3DS after installing. If the console can't install the CIA from the 
 ## Building from source
 
 To build locally, run `make build` with Go 1.26 and Docker. The file is saved to `build/whats3ds.3dsx`.
+
+The build compiles [FFmpeg 8.1.4](https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz) under LGPL 2.1 or later using `scripts/build-video.sh`. The license is included in RomFS. After building, run `sh scripts/test-video.sh` with a host C compiler and FFmpeg with libx264 to test decoding.
 
 Run `make run` to launch it in Azahar.
 

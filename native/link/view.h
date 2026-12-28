@@ -22,11 +22,11 @@ typedef struct {
     char status[121], draft[121], active_name[121];
     uint8_t active_group;
     char version[24], update_status[48];
-    uint8_t can_update;
+    uint8_t can_update, video_state;
     uint8_t text_cursor[4], text_flags, attachment, media_flags, audio_progress;
     uint8_t sticker_count, sticker_focus;
 } LinkView;
-_Static_assert(sizeof(LinkView) == 6266, "Go/native snapshot ABI mismatch");
+_Static_assert(sizeof(LinkView) == 6267, "Go/native snapshot ABI mismatch");
 bool link_ui_prepare(void);
 void link_ui_start(void);
 void link_ui_close(void);

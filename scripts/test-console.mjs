@@ -11,6 +11,7 @@ const ctr = {};
 let instance;
 const sound = mockHardware ? await readFile(new URL('../internal/whatsapp/testdata/silence.m4a', import.meta.url)) : null;
 let soundIndex = -1;
+let videoState = 0;
 let cameraPolls = 0;
 let updateBytes = 0;
 const mocks = {
@@ -46,6 +47,16 @@ const mocks = {
     const chunk = Uint8Array.of(79, 103, 103, 83).subarray(offset, offset + size);
     new Uint8Array(instance.exports.memory.buffer, ptr, chunk.length).set(chunk);
     return chunk.length;
+  },
+  mediafile(op) {
+    switch (op) {
+      case 0x204: videoState = 0; return 0;
+      case 0x206: return videoState ? 0 : -1;
+      case 0x208: return videoState;
+      case 0x209: return videoState = 1;
+      case 0x20a: return videoState = videoState === 1 ? 2 : 1;
+      default: throw new Error('Unexpected media file operation: ' + op);
+    }
   },
   viewer() { return 1; },
   decodejpeg() { return (320 << 16) | 240; },
