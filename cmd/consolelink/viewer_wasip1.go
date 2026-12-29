@@ -164,10 +164,11 @@ func saveOriginalPhoto(ctx context.Context, c *whatsmeow.Client, s inbox.Store, 
 }
 
 type viewerRequest struct {
-	ctx   context.Context
-	key   inbox.MediaKey
-	save  bool
-	video bool
+	ctx      context.Context
+	key      inbox.MediaKey
+	save     bool
+	video    bool
+	download bool
 }
 
 type viewerResult struct {
@@ -178,16 +179,16 @@ type viewerResult struct {
 }
 
 type photoViewer struct {
-	video, verified bool
-	state           uint8
-	target          inbox.MediaKey
-	ctx             context.Context
-	cancel          context.CancelFunc
-	queued          bool
-	previewShown    bool
-	finished        bool
-	saving          bool
-	status          string
+	video, verified, exportOnly bool
+	state                       uint8
+	target                      inbox.MediaKey
+	ctx                         context.Context
+	cancel                      context.CancelFunc
+	queued                      bool
+	previewShown                bool
+	finished                    bool
+	saving                      bool
+	status                      string
 }
 
 func (v *photoViewer) open(parent context.Context, key inbox.MediaKey, preview inbox.ViewerImage) {

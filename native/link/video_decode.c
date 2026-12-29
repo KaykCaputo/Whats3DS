@@ -4,6 +4,20 @@
 #include <libavutil/display.h>
 #include <math.h>
 
+void link_diagnostic(const char *format, ...);
+
+static unsigned failure;
+
+static bool failed(const char *stage, int error, unsigned reason) {
+    if (!video_interrupted()) {
+        char description[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(error,description,sizeof description);
+        link_diagnostic("Video %s: %d (%s)\n",stage,error,description);
+    }
+    failure = error == AVERROR(ENOMEM) ? VIDEO_MEMORY : reason;
+    return false;
+}
+
 typedef struct {
     AVCodecContext *codec;
     AVStream *stream;
@@ -19,9 +33,11 @@ static bool fits(int width, int height, bool enhanced) {
 static bool open_track(Track *track, AVStream *stream, bool enhanced) {
     const AVCodecParameters *p = stream->codecpar;
     const AVCodec *decoder = avcodec_find_decoder(p->codec_id);
-    if (!decoder) return false;
+    if (!decoder) return failed("decoder",AVERROR_DECODER_NOT_FOUND,VIDEO_CODEC);
     if (p->codec_type == AVMEDIA_TYPE_VIDEO) {
-        if (!fits(p->width,p->height,enhanced)) return false;
+        link_diagnostic("Video stream: %dx%d enhanced=%d\n",p->width,p->height,enhanced);
+        if (!fits(p->width,p->height,enhanced))
+            return failed("dimensions",AVERROR(EINVAL),p->width && p->height ? VIDEO_RESOLUTION : VIDEO_INVALID);
         const AVPacketSideData *matrix = av_packet_side_data_get(p->coded_side_data,
             p->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
         if (matrix && matrix->size >= 9*sizeof(int32_t)) {
@@ -30,11 +46,13 @@ static bool open_track(Track *track, AVStream *stream, bool enhanced) {
         }
     }
     AVCodecContext *c = track->codec = avcodec_alloc_context3(decoder);
-    if (!c || avcodec_parameters_to_context(c,p) < 0) return false;
+    int err = c ? avcodec_parameters_to_context(c,p) : AVERROR(ENOMEM);
+    if (err < 0) return failed("parameters",err,VIDEO_INVALID);
     c->thread_count = 1;
     c->max_pixels = enhanced ? 864*496 : 432*256;
     c->pkt_timebase = stream->time_base;
-    if (avcodec_open2(c,decoder,NULL) < 0) return false;
+    err = avcodec_open2(c,decoder,NULL);
+    if (err < 0) return failed("open codec",err,VIDEO_CODEC);
     track->stream = stream;
     return true;
 }
@@ -48,8 +66,9 @@ static uint16_t rgb565(int y, int u, int v) {
 }
 
 static bool render(const AVFrame *f, int rotation, bool enhanced) {
-    if (!fits(f->width,f->height,enhanced) ||
-        (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)) return false;
+    if (!fits(f->width,f->height,enhanced)) return failed("frame size",AVERROR(EINVAL),VIDEO_RESOLUTION);
+    if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
+        return failed("pixel format",AVERROR(ENOSYS),VIDEO_CODEC);
     int w = rotation % 2 ? f->height : f->width;
     int h = rotation % 2 ? f->width : f->height;
     int width = FFMIN(400,w), height = FFMAX(1,h*width/w);
@@ -58,7 +77,7 @@ static bool render(const AVFrame *f, int rotation, bool enhanced) {
         width = FFMAX(1,w*height/h);
     }
     uint16_t *pixels = malloc(width * height * sizeof *pixels);
-    if (!pixels) return false;
+    if (!pixels) return failed("render",AVERROR(ENOMEM),VIDEO_MEMORY);
     int columns[400];
     for (int x=0; x<width; ++x) columns[x] = x*w/width;
     for (int y=0; y<height; ++y) {
@@ -101,17 +120,24 @@ static int interrupt(void *opaque) {
 }
 
 static bool decode_packet(Track *t, AVPacket *packet, AVFrame *frame, bool enhanced, bool *shown, int *end) {
-    if (avcodec_send_packet(t->codec,packet) < 0) return false;
+    int sent = avcodec_send_packet(t->codec,packet);
+    if (sent < 0 && sent != AVERROR(EAGAIN)) return failed("send",sent,VIDEO_UNSUPPORTED);
     bool video = t->codec->codec_type == AVMEDIA_TYPE_VIDEO;
     while (!video_interrupted()) {
         int result = avcodec_receive_frame(t->codec,frame);
+        if (result == AVERROR(EAGAIN) && sent == AVERROR(EAGAIN)) {
+            sent = avcodec_send_packet(t->codec,packet);
+            if (sent < 0) return failed("retry",sent,VIDEO_UNSUPPORTED);
+            continue;
+        }
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return true;
-        if (result < 0) return false;
+        if (result < 0) return failed("receive",result,VIDEO_UNSUPPORTED);
         int64_t ts = frame->best_effort_timestamp;
         AVRational ms = {1,1000};
         int64_t position = ts == AV_NOPTS_VALUE ? t->next_ms :
             av_sat_sub64(av_rescale_q(ts,t->stream->time_base,ms),t->origin_ms);
-        if (position < -1000 || position > 3600000 || position > t->next_ms+10000) return false;
+        if (position < -1000 || position > 3600000 || position > t->next_ms+10000)
+            return failed("timestamp",AVERROR_INVALIDDATA,VIDEO_INVALID);
         int now = FFMAX(0,position);
         int64_t duration = av_rescale_q(frame->duration,t->stream->time_base,ms);
         t->next_ms = now + (duration > 0 && duration <= 1000 ? (int)duration : 33);
@@ -133,7 +159,8 @@ static int64_t start_ms(const Track *t) {
     return av_rescale_q(t->stream->start_time,t->stream->time_base,(AVRational){1,1000});
 }
 
-bool video_decode(const char *path, bool enhanced) {
+unsigned video_decode(const char *path, bool enhanced) {
+    failure = VIDEO_UNSUPPORTED;
     av_log_set_level(AV_LOG_QUIET);
     av_max_alloc(2*1024*1024);
     AVFormatContext *input = avformat_alloc_context();
@@ -142,11 +169,19 @@ bool video_decode(const char *path, bool enhanced) {
     Track video = {0}, audio = {0};
     bool shown = false, ok = false;
     int end = 0;
-    if (!input || !packet || !frame) goto done;
+    if (!input || !packet || !frame) {
+        failed("init",AVERROR(ENOMEM),VIDEO_MEMORY);
+        goto done;
+    }
     input->interrupt_callback.callback = interrupt;
     input->max_streams = 8;
     input->max_index_size = 512*1024;
-    if (avformat_open_input(&input,path,av_find_input_format("mov"),NULL) < 0) goto done;
+    int opened = avformat_open_input(&input,path,av_find_input_format("mov"),NULL);
+    if (opened < 0) {
+        failed("open file/mov",opened,VIDEO_INVALID);
+        goto done;
+    }
+    link_diagnostic("Video mov: streams=%u\n",input->nb_streams);
     for (unsigned i=0; i<input->nb_streams; ++i) {
         AVStream *s = input->streams[i];
         if (!video.stream && s->codecpar->codec_id == AV_CODEC_ID_H264) {
@@ -156,9 +191,14 @@ bool video_decode(const char *path, bool enhanced) {
             open_track(&audio,s,enhanced);
         }
     }
-    if (!video.stream) goto done;
+    if (!video.stream) {
+        failed("no h264",AVERROR_DECODER_NOT_FOUND,VIDEO_CODEC);
+        goto done;
+    }
     int64_t start = FFMIN(start_ms(&video),start_ms(&audio));
     if (start != INT64_MAX) video.origin_ms = audio.origin_ms = start;
+    failure = VIDEO_UNSUPPORTED;
+    link_diagnostic("Video timeline: offset=%d audio=%d rotation=%d\n",video.origin_ms != 0,audio.stream != NULL,video.rotation);
     while (!video_interrupted()) {
         int result = av_read_frame(input,packet);
         if (result == AVERROR_EOF) {
@@ -168,7 +208,10 @@ bool video_decode(const char *path, bool enhanced) {
             ok = !video_interrupted();
             break;
         }
-        if (result < 0) break;
+        if (result < 0) {
+            failed("demux",result,VIDEO_INVALID);
+            break;
+        }
         AVStream *stream = input->streams[packet->stream_index];
         if (stream == video.stream && !decode_packet(&video,packet,frame,enhanced,&shown,&end)) break;
         if (stream == audio.stream && !decode_packet(&audio,packet,frame,enhanced,&shown,&end)) audio.stream = NULL;
@@ -180,5 +223,7 @@ done:
     av_frame_free(&frame);
     av_packet_free(&packet);
     avformat_close_input(&input);
-    return ok;
+    unsigned status = video_interrupted() ? VIDEO_STOPPED : ok ? VIDEO_ENDED : failure;
+    link_diagnostic("Video done: state=%u rendered=%d end_ms=%d\n",status,shown,end);
+    return status;
 }

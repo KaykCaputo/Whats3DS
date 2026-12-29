@@ -137,13 +137,15 @@ static void play(void *unused) {
         ring = linearAlloc(VIDEO_RING*sizeof *ring);
         if (ring) memset(ring,0,VIDEO_RING*sizeof *ring);
     }
-    bool ok = video_decode("file:" VIDEO_PATH,enhanced);
+    link_diagnostic("Video worker: linear=%u sound=%d\n",(unsigned)linearSpaceFree(),ring != NULL);
+    unsigned result = video_decode("file:" VIDEO_PATH,enhanced);
     audio_enable(false);
     if (sound) csndExit();
     if (ring) linearFree(ring);
     ring = NULL;
     while (queued) free(pending[--queued].pixels);
-    atomic_store(&state,ok ? VIDEO_ENDED : VIDEO_UNSUPPORTED);
+    link_diagnostic("Video cleanup: linear=%u\n",(unsigned)linearSpaceFree());
+    atomic_store(&state,result);
 }
 
 void link_video_stop(void) {
@@ -167,7 +169,10 @@ unsigned link_video_control(unsigned action) {
         atomic_store(&state,VIDEO_PLAYING);
         APT_CheckNew3DS(&enhanced);
         worker = threadCreate(play,NULL,160*1024,0x32,0,false);
-        if (!worker) atomic_store(&state,VIDEO_UNSUPPORTED);
+        if (!worker) {
+            link_diagnostic("Video thread allocation failed\n");
+            atomic_store(&state,VIDEO_MEMORY);
+        }
     } else if (action == 2) {
         atomic_store(&paused,!atomic_load(&paused));
     } else if (action == 3) {

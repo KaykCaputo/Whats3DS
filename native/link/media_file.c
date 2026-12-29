@@ -85,10 +85,15 @@ U32 i3_ctr9_mediafile(wasmModuleInstance *i, U32 op, U32 ptr, U32 size, U32 posi
         case 5:
             if (video_spool < 0) return UINT32_MAX;
             video_ready = close(video_spool) == 0;
+            link_diagnostic("Video spool closed=%d bytes=%u\n",video_ready,link_video_bytes());
             video_spool = -1;
             return video_ready ? 0 : UINT32_MAX;
         case 6: return copy_video();
         case 7: cancel_copy(); return 0;
+        case 11: {
+            bool enhanced = false;
+            return R_SUCCEEDED(APT_CheckNew3DS(&enhanced)) ? enhanced : UINT32_MAX;
+        }
         case 8: case 9: case 10:
             return video_ready ? link_video_control(op-8) : VIDEO_STOPPED;
         default: if (op > 3) return UINT32_MAX;
@@ -103,6 +108,7 @@ U32 i3_ctr9_mediafile(wasmModuleInstance *i, U32 op, U32 ptr, U32 size, U32 posi
     case 0:
         if (*fd >= 0) close(*fd);
         *fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        if (video && *fd < 0) link_diagnostic("Video spool open: %d\n",errno);
         *offset = 0;
         return *fd < 0 ? UINT32_MAX : 0;
     case 1: case 2: {
@@ -112,6 +118,8 @@ U32 i3_ctr9_mediafile(wasmModuleInstance *i, U32 op, U32 ptr, U32 size, U32 posi
             return UINT32_MAX;
         void *data = link_buffer(i, ptr, size);
         ssize_t count = op == 1 ? read(*fd, data, size) : write(*fd, data, size);
+        if (video && (count < 0 || (op == 2 && count != size)))
+            link_diagnostic("Video spool op=%u short=%d error=%d\n",op,count >= 0,count < 0 ? errno : 0);
         *offset = count < 0 ? -1 : (off_t)position + count;
         if (video && op == 2 && count > 0 && (unsigned)*offset > atomic_load(&downloaded))
             atomic_store(&downloaded,*offset);

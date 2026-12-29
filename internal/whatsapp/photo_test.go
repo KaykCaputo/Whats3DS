@@ -351,3 +351,17 @@ func TestVideoDownload(t *testing.T) {
 		})
 	}
 }
+
+func TestVideoPlaybackLimits(t *testing.T) {
+	for _, tc := range []struct {
+		width, height uint32
+		old, newer    bool
+	}{
+		{432, 256, false, false}, {256, 432, false, false}, {0, 1080, false, false}, {640, 360, true, false}, {496, 864, true, false}, {865, 400, true, true}, {500, 500, true, true},
+	} {
+		raw, err := proto.Marshal(&waE2E.VideoMessage{Width: &tc.width, Height: &tc.height})
+		if err != nil || VideoExceedsScreen(raw, false) != tc.old || VideoExceedsScreen(raw, true) != tc.newer {
+			t.Fatalf("unexpected playback eligibility at %dx%d", tc.width, tc.height)
+		}
+	}
+}

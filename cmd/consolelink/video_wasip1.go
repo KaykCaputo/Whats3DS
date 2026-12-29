@@ -60,6 +60,7 @@ const (
 	videoPoll   = 8
 	videoStart  = 9
 	videoToggle = 10
+	videoModel  = 11
 	videoAction = 0x20000000
 )
 
@@ -69,10 +70,14 @@ const (
 	videoEnded
 	videoUnsupported
 	videoLoading
+	videoResolution
+	videoCodec
+	videoMemory
+	videoInvalid
 )
 
 func (v *photoViewer) canSave() bool {
-	return v.finished && !v.saving && (!v.video || v.verified)
+	return v.finished && !v.saving && (!v.video || v.verified || v.exportOnly)
 }
 
 func (v *photoViewer) playback(toggle bool) bool {
@@ -96,8 +101,19 @@ func (v *photoViewer) playback(toggle bool) bool {
 		return false
 	}
 	v.state = state
-	if state == videoUnsupported && !v.saving {
-		v.status = "Can't play. Save to SD."
+	if !v.saving {
+		switch state {
+		case videoResolution:
+			v.status = "Video resolution too high"
+		case videoCodec:
+			v.status = "Unsupported video format"
+		case videoMemory:
+			v.status = "Not enough memory for video"
+		case videoInvalid:
+			v.status = "Invalid video file"
+		case videoUnsupported:
+			v.status = "Can't play. Save to SD."
+		}
 	}
 	return true
 }
