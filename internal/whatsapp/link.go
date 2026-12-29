@@ -37,6 +37,22 @@ func Connect(ctx context.Context, client *whatsmeow.Client, show func(string) er
 	return ConnectWithStatus(ctx, client, show, func(string) error { return nil })
 }
 
+var ErrRevoked = errors.New("device unlinked")
+
+func SessionFailure(event any) error {
+	switch event.(type) {
+	case *events.LoggedOut:
+		return ErrRevoked
+	case *events.StreamReplaced:
+		return errors.New("session replaced by another connection")
+	case *events.ClientOutdated:
+		return errors.New("WhatsApp client version rejected")
+	case *events.TemporaryBan:
+		return errors.New("WhatsApp temporarily restricted this device")
+	}
+	return nil
+}
+
 // ConnectWithStatus reports post-pairing progress without logging private data.
 func ConnectWithStatus(ctx context.Context, client *whatsmeow.Client, show func(string) error, status func(string) error) error {
 	connected := make(chan struct{}, 1)
@@ -127,7 +143,7 @@ func ConnectWithStatus(ctx context.Context, client *whatsmeow.Client, show func(
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-revoked:
-			return errors.New("linked device was logged out")
+			return ErrRevoked
 		case <-connected:
 			return update("Connected; opening conversations...")
 		case item, ok := <-qr:

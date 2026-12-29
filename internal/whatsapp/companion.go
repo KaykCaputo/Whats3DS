@@ -10,11 +10,22 @@ import (
 // RecoverLocalHistory runs after the current companion has authenticated.
 // Distinct primary WhatsApp accounts never share inbox partitions.
 func RecoverLocalHistory(ctx context.Context, s inbox.Store, current types.JID) error {
-	owner := current.ToNonAD()
-	if owner.IsEmpty() || owner.Server != types.DefaultUserServer {
+	owner, err := inbox.Canonical(ctx, s.DB, current.ToNonAD().String())
+	if err != nil {
+		return err
+	}
+	target, err := types.ParseJID(s.Account)
+	if err != nil || target.IsEmpty() || current.IsEmpty() {
 		return nil
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT DISTINCT account FROM ui_chats WHERE account<>? ORDER BY account`, s.Account)
+	identity, err := inbox.Canonical(ctx, s.DB, target.ToNonAD().String())
+	if err != nil {
+		return err
+	}
+	if identity != owner || (current.Server != types.DefaultUserServer && current.Server != types.HiddenUserServer) {
+		return nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT account FROM ui_chats WHERE account<>?1 UNION SELECT account FROM ui_opened_photos WHERE account<>?1`, s.Account)
 	if err != nil {
 		return err
 	}
@@ -25,10 +36,7 @@ func RecoverLocalHistory(ctx context.Context, s inbox.Store, current types.JID) 
 			rows.Close()
 			return err
 		}
-		jid, err := types.ParseJID(account)
-		if err == nil && jid.ToNonAD() == owner {
-			sources = append(sources, account)
-		}
+		sources = append(sources, account)
 	}
 	err = rows.Err()
 	rows.Close()
@@ -36,6 +44,17 @@ func RecoverLocalHistory(ctx context.Context, s inbox.Store, current types.JID) 
 		return err
 	}
 	for _, source := range sources {
+		jid, err := types.ParseJID(source)
+		if err != nil || jid.IsEmpty() {
+			continue
+		}
+		other, err := inbox.Canonical(ctx, s.DB, jid.ToNonAD().String())
+		if err != nil {
+			return err
+		}
+		if other != owner {
+			continue
+		}
 		if err := s.RecoverCompanion(ctx, source); err != nil {
 			return err
 		}

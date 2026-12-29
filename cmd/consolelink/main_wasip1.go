@@ -246,7 +246,7 @@ func syncAppState(ctx context.Context, client *whatsmeow.Client, name appstate.W
 	return nil
 }
 
-func run() error {
+func run() (result error) {
 	initial, reserved := guestMemoryReservation()
 	limit, gc := guestMemoryTarget(initial, reserved)
 	debug.SetMemoryLimit(limit)
@@ -314,7 +314,11 @@ func run() error {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	store.SetOSInfo("Whats3DS", [3]uint32{0, 1, 0})
+	var version [3]uint32
+	for i, part := range versionParts(appVersion) {
+		version[i] = uint32(part)
+	}
+	store.SetOSInfo("Whats3DS", version)
 	// Keep the first download useful on the original console’s memory budget.
 	history := store.DeviceProps.HistorySyncConfig
 	history.InlineInitialPayloadInE2EeMsg = new(false)
@@ -329,7 +333,50 @@ func run() error {
 	whatsmeow.KeepAliveMaxFailTime = 75 * time.Second
 	client := whatsapp.NewClient(device, httpClient)
 	client.SynchronousAck = true
+	ctx, stopSession := context.WithCancelCause(ctx)
+	defer stopSession(nil)
 	client.BackgroundEventCtx = ctx
+	var lastAuth, lastDisconnect, lastPassive, lastRetry time.Time
+	logState := func(last *time.Time, state string) {
+		if time.Since(*last) >= 30*time.Second {
+			fmt.Println("Session:", state)
+			*last = time.Now()
+		}
+	}
+	client.ConsolePassiveResult = func(ok bool) {
+		if !ok {
+			logState(&lastPassive, "post-login active mode failed")
+		}
+	}
+	watch := client.AddEventHandler(func(event any) {
+		if err := whatsapp.SessionFailure(event); err != nil {
+			fmt.Println("Session:", err)
+			stopSession(err)
+			return
+		}
+		switch event.(type) {
+		case *events.Connected:
+			logState(&lastAuth, "authenticated")
+		case *events.Disconnected:
+			logState(&lastDisconnect, "transport disconnected")
+		}
+	})
+	defer client.RemoveEventHandler(watch)
+	defer func() {
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			result = cause
+		}
+		if errors.Is(result, whatsapp.ErrRevoked) {
+			if !device.Deleted {
+				if err := device.Delete(context.Background()); err != nil {
+					result = errors.New("Cannot clear revoked device. Check the SD card.")
+					return
+				}
+			}
+			relink()
+			result = nil
+		}
+	}()
 	feed := &historyFeed{}
 	feed.attach(client)
 	// The inbox reads saved contacts and pinned settings from the protocol
@@ -381,7 +428,10 @@ func run() error {
 	} else {
 		client.InitialAutoReconnect = true
 		client.AutoReconnectHook = func(err error) bool {
-			fmt.Printf("Reconnect failed: %v\n", err)
+			logState(&lastRetry, "reconnect failed")
+			if ctx.Err() != nil {
+				return false
+			}
 			var failure connectError
 			if errors.As(err, &failure) && !retryableTLS(err) {
 				report(failure)
@@ -389,26 +439,13 @@ func run() error {
 			}
 			return true
 		}
-		watch := client.AddEventHandler(func(event any) {
-			switch e := event.(type) {
-			case *events.ConnectFailure:
-				report(fmt.Errorf("server rejected login (code %d)", int(e.Reason)))
-			case *events.ClientOutdated:
-				report(errors.New("WhatsApp client version rejected"))
-			case *events.TemporaryBan:
-				report(errors.New("WhatsApp temporarily restricted this device"))
-			case *events.StreamReplaced:
-				report(errors.New("session replaced by another connection"))
-			}
-		})
-		defer client.RemoveEventHandler(watch)
 		go func() {
 			if err := client.ConnectContext(ctx); err != nil && ctx.Err() == nil {
 				var failure connectError
 				if errors.As(err, &failure) {
 					report(failure)
 				} else {
-					report(fmt.Errorf("reconnect: %w", err))
+					report(errors.New("Waiting for network..."))
 				}
 			}
 		}()
@@ -454,7 +491,7 @@ func main() {
 		default:
 			fmt.Fprintln(os.Stderr, "Session failed:", err)
 		}
-		fmt.Println("Session detail:", err)
+
 		os.Exit(1)
 	}
 	fmt.Println("Session closed.")

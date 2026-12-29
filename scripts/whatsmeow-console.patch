@@ -1928,3 +1928,33 @@
 +func (cli *Client) ConsoleServerTimeOffset() time.Duration {
 +	return time.Duration(cli.serverTimeOffset.Load())
 +}
+--- a/connectionevents.go
++++ b/connectionevents.go
+@@ -42,0 +43,4 @@
++		err := cli.Store.Delete(ctx)
++		if err != nil {
++			cli.Log.Warnf("Failed to delete store after device_removed error: %v", err)
++		}
+@@ -44,4 +47,0 @@
+-		err := cli.Store.Delete(ctx)
+-		if err != nil {
+-			cli.Log.Warnf("Failed to delete store after device_removed error: %v", err)
+-		}
+@@ -127,0 +128,4 @@
++		err := cli.Store.Delete(ctx)
++		if err != nil {
++			cli.Log.Warnf("Failed to delete store after %d failure: %v", int(reason), err)
++		}
+@@ -129,4 +132,0 @@
+-		err := cli.Store.Delete(ctx)
+-		if err != nil {
+-			cli.Log.Warnf("Failed to delete store after %d failure: %v", int(reason), err)
+-		}
+@@ -200,0 +201,3 @@
++		if cli.ConsolePassiveResult != nil {
++			cli.ConsolePassiveResult(err == nil)
++		}
+--- a/client.go
++++ b/client.go
+@@ -63,0 +64 @@
++	ConsolePassiveResult func(bool)

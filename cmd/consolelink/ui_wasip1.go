@@ -494,7 +494,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 	go func() { defer close(namesStopped); new(groupNames).run(ctx, c, s, feed, namesNow) }()
 
 	recovery := make(chan error, 1)
-	go func() { recovery <- whatsapp.RecoverLocalHistory(ctx, s, c.Store.ID.ToNonAD()) }()
+	owner := c.Store.GetJID()
+	go func() {
+		started := time.Now()
+		err := whatsapp.RecoverLocalHistory(ctx, s, owner)
+		fmt.Printf("Local recovery: ok=%t ms=%d\n", err == nil, time.Since(started).Milliseconds())
+		recovery <- err
+	}()
 	recovering := true
 	defer func() {
 		cancel()
@@ -842,7 +848,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			views = 0
 		}
 		if unlinkResult == nil && (c.Store.ID == nil || c.Store.Deleted) {
-			return errors.New("Device unlinked; restart to pair again")
+			return whatsapp.ErrRevoked
 		}
 		stale := online && missedHeartbeat.Load()
 		if wasStale != stale {
