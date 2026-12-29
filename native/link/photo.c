@@ -139,6 +139,101 @@ U32 i3_ctr13_thumbnailjpeg(wasmModuleInstance *i, U32 source, U32 length, U32 ou
     return photo_thumbnail(NULL, data, length, rgba);
 }
 
+static unsigned exif_orientation(const struct jpeg_marker_struct *marker) {
+    for (; marker; marker = marker->next) {
+        const uint8_t *d = marker->data;
+        const unsigned size = marker->data_length;
+        if (size < 14 || memcmp(d, "Exif\0\0", 6)) continue;
+        d += 6;
+        const bool little = d[0] == 'I';
+        #define EXIF16(p) (little ? (p)[0] | (p)[1] << 8 : (p)[0] << 8 | (p)[1])
+        const unsigned directory = little ? d[4] | d[5] << 8 : d[6] << 8 | d[7];
+        if (directory + 2 > size - 6) return 1;
+        const unsigned entries = EXIF16(d + directory);
+        for (unsigned n = 0; n < entries; ++n) {
+            const unsigned at = directory + 2 + n * 12;
+            if (at + 12 > size - 6) break;
+            if (EXIF16(d + at) == 0x112) {
+                const unsigned value = EXIF16(d + at + 8);
+                return value >= 1 && value <= 8 ? value : 1;
+            }
+        }
+        #undef EXIF16
+    }
+    return 1;
+}
+
+typedef struct {
+    struct jpeg_decompress_struct decoder;
+    struct jpeg_compress_struct encoder;
+    PhotoError error;
+} PhotoCopy;
+
+bool link_compact_jpeg(FILE *file, const uint8_t *data, size_t size, unsigned max_side,
+                       int quality, uint8_t **jpeg, unsigned long *length) {
+    PhotoCopy *copy = calloc(1, sizeof *copy);
+    if (!copy) return false;
+    struct jpeg_decompress_struct *in = &copy->decoder;
+    struct jpeg_compress_struct *out = &copy->encoder;
+    in->err = out->err = jpeg_std_error(&copy->error.base);
+    copy->error.base.error_exit = photo_error;
+    *jpeg = NULL;
+    *length = 0;
+    bool ok = false;
+    if (setjmp(copy->error.failed)) goto done;
+    jpeg_create_decompress(in);
+    jpeg_create_compress(out);
+    in->mem->max_memory_to_use = 256L << 10;
+    if (file) jpeg_stdio_src(in, file);
+    else jpeg_mem_src(in, data, size);
+    jpeg_save_markers(in, JPEG_APP0 + 1, 1024);
+    if (jpeg_read_header(in, TRUE) != JPEG_HEADER_OK || in->image_width > 8192 || in->image_height > 8192 ||
+        (in->jpeg_color_space != JCS_YCbCr && in->jpeg_color_space != JCS_GRAYSCALE))
+        goto done;
+    const unsigned orientation = exif_orientation(in->marker_list);
+    in->out_color_space = in->jpeg_color_space;
+    in->dct_method = JDCT_IFAST;
+    in->scale_denom = 8;
+    for (in->scale_num = 8; in->scale_num > 1; --in->scale_num) {
+        jpeg_calc_output_dimensions(in);
+        if (in->output_width <= max_side && in->output_height <= max_side) break;
+    }
+    if (!jpeg_start_decompress(in)) goto done;
+    jpeg_mem_dest(out, jpeg, length);
+    out->image_width = in->output_width;
+    out->image_height = in->output_height;
+    out->input_components = in->output_components;
+    out->in_color_space = in->out_color_space;
+    jpeg_set_defaults(out);
+    out->dct_method = JDCT_IFAST;
+    jpeg_set_quality(out, quality, TRUE);
+    jpeg_start_compress(out, TRUE);
+    if (orientation != 1) {
+        uint8_t exif[] = {'E','x','i','f',0,0, 'M','M',0,42, 0,0,0,8, 0,1,
+                          1,0x12, 0,3, 0,0,0,1, 0,(uint8_t)orientation,0,0, 0,0,0,0};
+        jpeg_write_marker(out, JPEG_APP0 + 1, exif, sizeof exif);
+    }
+    JSAMPARRAY row = in->mem->alloc_sarray((j_common_ptr)in, JPOOL_IMAGE,
+                                           in->output_width * in->output_components, 1);
+    while (out->next_scanline < out->image_height) {
+        if (jpeg_read_scanlines(in, row, 1) != 1) goto done;
+        jpeg_write_scanlines(out, row, 1);
+    }
+    jpeg_finish_compress(out);
+    ok = true;
+done:
+    if (!ok && out->dest) out->dest->term_destination(out);
+    jpeg_destroy_compress(out);
+    jpeg_destroy_decompress(in);
+    free(copy);
+    if (!ok) {
+        free(*jpeg);
+        *jpeg = NULL;
+        *length = 0;
+    }
+    return ok;
+}
+
 bool link_encode_camera(const uint16_t *frame, unsigned width, unsigned height,
                         uint8_t **jpeg, unsigned long *length) {
     struct jpeg_compress_struct *encoder = calloc(1, sizeof *encoder);

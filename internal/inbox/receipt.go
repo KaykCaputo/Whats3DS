@@ -7,6 +7,8 @@ type ReceiptState uint8
 const (
 	ReceiptDelivered ReceiptState = 1
 	ReceiptRead      ReceiptState = 2
+	// ReceiptSending is only drawn, never stored.
+	ReceiptSending ReceiptState = 3
 )
 
 func (s Store) SaveReceipt(ctx context.Context, q Execer, jid, id string, state ReceiptState) error {

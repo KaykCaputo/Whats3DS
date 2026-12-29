@@ -137,7 +137,7 @@ func (s *socket) transfer(b []byte, writeLimit time.Time) (int, error) {
 			return 0, io.EOF
 		case n == -2:
 			time.Sleep(delay)
-			delay = min(10*time.Millisecond, delay*2)
+			delay = min(socketPoll(), delay*2)
 		default:
 			return 0, errors.New("console TLS socket failed")
 		}
@@ -347,7 +347,7 @@ func run() error {
 		}
 	}
 	once := &whatsapp.OncePhotos{}
-	handler := whatsapp.AttachInbox(ctx, client, db, once, report)
+	handler := whatsapp.AttachInbox(ctx, client, db, once, report, alertClosed(ctx, db, client))
 	defer func() { cancel(); client.Disconnect(); client.RemoveEventHandler(handler) }()
 	if device.ID == nil {
 		err = whatsapp.ConnectWithStatus(ctx, client, func(code string) error {

@@ -4,35 +4,35 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { LIMIT = 120, KEY_COLUMNS = 10 };
+enum { LIMIT = 500, KEY_COLUMNS = 10 };
 typedef enum { LETTERS, SYMBOLS, ACCENTS } KeyboardPage;
 
 // One UTF-8 string per touch target. Byte offsets are not key positions.
 static const char *const *keyboard_row(KeyboardPage page, bool shift, int row) {
     static const char *const letters[][KEY_COLUMNS] = {
         {"q","w","e","r","t","y","u","i","o","p"},
-        {"a","s","d","f","g","h","j","k","l"},
-        {"z","x","c","v","b","n","m"},
+        {"a","s","d","f","g","h","j","k","l","ñ"},
+        {"z","x","c","v","b","n","m",",",".","?"},
     };
     static const char *const upper[][KEY_COLUMNS] = {
         {"Q","W","E","R","T","Y","U","I","O","P"},
-        {"A","S","D","F","G","H","J","K","L"},
-        {"Z","X","C","V","B","N","M"},
+        {"A","S","D","F","G","H","J","K","L","Ñ"},
+        {"Z","X","C","V","B","N","M","¿","¡","!"},
     };
     static const char *const punct[][KEY_COLUMNS] = {
         {"1","2","3","4","5","6","7","8","9","0"},
-        {"-","/",":",";","(",")","$","&","@","\""},
-        {".",",","?","!","'","#","%","+","=","_"},
+        {"-","/",":",";","(",")","€","&","@","\""},
+        {".",",","¿","?","¡","!","'","+","=","_"},
     };
     static const char *const accents[][KEY_COLUMNS] = {
-        {"á","à","â","ã","ä","å","æ","ç","ñ"},
-        {"é","è","ê","ë","í","ì","î","ï","ý"},
-        {"ó","ò","ô","õ","ö","ú","ù","û","ü"},
+        {"á","é","í","ó","ú","ü","ñ","ç","º","ª"},
+        {"à","è","ì","ò","ù","â","ê","î","ô","û"},
+        {"ã","õ","ä","ë","ï","ö","å","æ","ý","#"},
     };
     static const char *const capitals[][KEY_COLUMNS] = {
-        {"Á","À","Â","Ã","Ä","Å","Æ","Ç","Ñ"},
-        {"É","È","Ê","Ë","Í","Ì","Î","Ï","Ý"},
-        {"Ó","Ò","Ô","Õ","Ö","Ú","Ù","Û","Ü"},
+        {"Á","É","Í","Ó","Ú","Ü","Ñ","Ç","$","%"},
+        {"À","È","Ì","Ò","Ù","Â","Ê","Î","Ô","Û"},
+        {"Ã","Õ","Ä","Ë","Ï","Ö","Å","Æ","Ý","*"},
     };
     if (page == SYMBOLS) return punct[row];
     if (page == ACCENTS) return shift ? capitals[row] : accents[row];
@@ -50,6 +50,14 @@ static bool keyboard_append(char *draft, const char *key) {
     if (used + bytes > LIMIT) return false;
     memcpy(draft + used, key, bytes + 1);
     return true;
+}
+
+static bool keyboard_sentence_start(const char *text) {
+    size_t n = strlen(text);
+    if (!n) return true;
+    if (text[n - 1] != ' ') return false;
+    while (n && text[n - 1] == ' ') --n;
+    return !n || strchr(".?!", text[n - 1]) != NULL;
 }
 
 static const char keyboard_path[] = "sdmc:/3ds/whats3ds/keyboard.txt";

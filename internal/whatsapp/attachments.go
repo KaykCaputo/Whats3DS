@@ -29,16 +29,16 @@ import (
 const voiceMax = 512 << 10
 
 // SendAttachment uploads the selected photo, audio, voice message, or sticker and saves the sent message.
-func SendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, caption string, kind int, seconds uint32, data []byte) error {
-	return sendAttachment(ctx, c, s, jid, caption, kind, seconds, data, nil)
+func SendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, caption string, kind int, seconds uint32, data, thumbnail []byte) error {
+	return sendAttachment(ctx, c, s, jid, caption, kind, seconds, data, thumbnail, nil)
 }
 
 // SendSticker reuploads an original and any audio referenced by its descriptor.
 func SendSticker(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid string, data []byte, source *waE2E.StickerMessage) error {
-	return sendAttachment(ctx, c, s, jid, "", 2, 0, data, source.GetAudioMessage())
+	return sendAttachment(ctx, c, s, jid, "", 2, 0, data, nil, source.GetAudioMessage())
 }
 
-func sendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, caption string, kind int, seconds uint32, data []byte, sound *waE2E.AudioMessage) error {
+func sendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, caption string, kind int, seconds uint32, data, thumbnail []byte, sound *waE2E.AudioMessage) error {
 	target, err := types.ParseJID(jid)
 	if err != nil || !supported(target) || !c.IsLoggedIn() {
 		return errors.New("cannot send attachment")
@@ -90,6 +90,9 @@ func sendAttachment(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid
 			URL: &upload.URL, DirectPath: &upload.DirectPath, FileLength: &upload.FileLength,
 			MediaKey: upload.MediaKey, FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256,
 			Mimetype: new("image/jpeg"), Caption: &caption, Width: new(uint32(cfg.Width)), Height: new(uint32(cfg.Height)),
+		}
+		if len(thumbnail) > 0 && len(thumbnail) <= embeddedMax {
+			msg.ImageMessage.JPEGThumbnail = thumbnail
 		}
 	case 2:
 		msg.StickerMessage = &waE2E.StickerMessage{
@@ -170,7 +173,7 @@ func sendAttachmentMessage(ctx context.Context, c *whatsmeow.Client, s inbox.Sto
 				MessageSource: types.MessageSource{Chat: target, IsFromMe: true, IsGroup: target.Server == types.GroupServer},
 				PushName:      "You"},
 			Message: msg,
-		}, false)
+		}, false, nil)
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrLocalAfterSend, err)

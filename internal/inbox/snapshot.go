@@ -8,12 +8,13 @@ import (
 
 // Snapshot is a bounded, byte-oriented ABI for the shared native demo renderer.
 // All fields have byte alignment; keep native/link/view.h in sync.
-const ViewRows = 3
+const ViewRows = 4
 const ViewMessages = 6
 const ViewMediaSlots = 3
 const ViewStickerSlots = 6
 const ViewPreviewSlots = ViewMediaSlots + ViewStickerSlots
 const ViewText = 120
+const ViewDraft = 501
 const ViewBodyRunes = 128
 const ViewBodyBytes = ViewBodyRunes*4 + 1
 const ViewSender = 65
@@ -23,7 +24,7 @@ const ViewAvatarSize = ViewRows * AvatarStride
 const MediaStride = 1 + PreviewSide*PreviewSide*4
 const ActiveAvatarOffset = ViewAvatarSize + ViewPreviewSlots*MediaStride
 const ViewPhotoSize = ActiveAvatarOffset + AvatarStride
-const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+2*ViewSender+ViewQuote+6+2) + 3*121 + 1 + 24 + 48 + 2 + 10
+const ViewSize = 5 + ViewRows*(121+121+6+2) + ViewMessages*(ViewBodyBytes+2*ViewSender+ViewQuote+6+2) + 2*121 + ViewDraft + 1 + 24 + 48 + 2 + 10
 
 type ViewChat struct {
 	Name, Preview, Stamp    string
@@ -87,7 +88,7 @@ func (v View) Encode() []byte {
 func (v View) EncodeInto(b []byte) {
 	clear(b[:ViewSize])
 	rows, messages := min(len(v.Chats), ViewRows), min(len(v.Messages), ViewMessages)
-	b[0], b[1], b[2] = byte(rows), 255, byte(min(max(v.Filter, 0), 2))
+	b[0], b[1], b[2] = byte(rows), 255, byte(min(max(v.Filter, 0), FilterArchived))
 	if v.Selected >= 0 && v.Selected < rows {
 		b[1] = byte(v.Selected)
 	}
@@ -164,7 +165,7 @@ func (v View) EncodeInto(b []byte) {
 		at++
 	}
 	put(v.Status, 121)
-	put(v.Draft, 121)
+	put(v.Draft, ViewDraft)
 	put(v.ActiveName, 121)
 	if v.ActiveGroup {
 		b[at] = 1

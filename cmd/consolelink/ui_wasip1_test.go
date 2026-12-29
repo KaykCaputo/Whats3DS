@@ -57,3 +57,16 @@ func TestReuseVisiblePreview(t *testing.T) {
 		}
 	}
 }
+
+func TestReplyTargetsBottomMessageOfDisplayedRevision(t *testing.T) {
+	ids := [inbox.ViewMessages]string{"older", "selected"}
+	got := replyTarget(replyAction|54, 54, ids)
+	ids[2] = "new arrival"
+	if got != "selected" || replyTarget(replyAction|54, 55, ids) != "" {
+		t.Fatal("reply followed a newer message")
+	}
+	ids[2] = sendingID
+	if replyTarget(replyAction|55, 55, ids) != "" || replyTarget(replyAction|55, 55, [inbox.ViewMessages]string{}) != "" {
+		t.Fatal("reply without a saved message")
+	}
+}

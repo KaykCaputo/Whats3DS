@@ -61,7 +61,7 @@ func TestStressInboxDuringPhotoDownload(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	_, err = db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`)
 	if err != nil {
@@ -91,7 +91,7 @@ CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first
 			Body: &stalledMedia{ctx: req.Context(), opened: opened, resume: resume, reader: bytes.NewReader(encrypted)}}, nil
 	})}}
 	client := NewClient(&store.Device{ID: &account}, httpClient)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	base := time.Now().Add(-time.Hour).Truncate(time.Second)
 	source := types.MessageSource{Chat: chat, Sender: chat}
@@ -237,7 +237,7 @@ func TestStressPhotoPreviewsUseBoundedDiskPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}

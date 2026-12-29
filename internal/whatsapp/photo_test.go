@@ -89,7 +89,7 @@ func TestOpenPhotoUsesSignedOriginal(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+			if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 				t.Fatal(err)
 			}
 			s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -193,7 +193,7 @@ func TestDownloadPhotoVerifiesFileBeforeDisplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+			if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 				t.Fatal(err)
 			}
 			s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -287,7 +287,7 @@ func TestVideoDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}

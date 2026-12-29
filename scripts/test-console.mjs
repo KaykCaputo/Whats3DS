@@ -28,7 +28,7 @@ const mocks = {
     }
     if (command === 13) return cameraPolls++ === 0 ? 2 : 0;
     if (command === 6) return 15;
-    if ([1, 2, 3, 5, 7, 8, 10, 14].includes(command)) return 1;
+    if ([1, 2, 3, 5, 7, 8, 10, 14, 16].includes(command)) return 1;
     if (command === 12) return 2;
     throw new Error('Unexpected attachment command: ' + command);
   },

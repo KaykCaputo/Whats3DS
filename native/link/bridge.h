@@ -25,5 +25,7 @@ U32 link_display_jpeg(FILE *file);
 U32 link_display_png(FILE *file);
 bool link_photo_thumbnail(const char *path, uint8_t *rgba);
 bool link_png_thumbnail(FILE *file, uint8_t *rgba);
+bool link_compact_jpeg(FILE *file, const uint8_t *data, size_t size, unsigned max_side,
+                       int quality, uint8_t **jpeg, unsigned long *length);
 bool link_encode_camera(const uint16_t *frame, unsigned width, unsigned height,
                         uint8_t **jpeg, unsigned long *length);

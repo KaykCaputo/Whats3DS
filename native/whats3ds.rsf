@@ -44,8 +44,12 @@ AccessControlInfo:
     - csnd:SND
     - fs:USER
     - gsp::Gpu
+    - gsp::Lcd
     - hid:USER
     - mic:u
+    - ndm:u
+    - news:u
+    - ptm:u
     - ptm:sysm
     - soc:U
     - ssl:C
@@ -90,6 +94,8 @@ SystemControlInfo:
     hid: 0x0004013000001D02
     mic: 0x0004013000002002
     ptm: 0x0004013000002202
+    ndm: 0x0004013000002B02
+    news: 0x0004013000003502
     csnd: 0x0004013000002702
     socket: 0x0004013000002E02
     ssl: 0x0004013000002F02

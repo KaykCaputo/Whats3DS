@@ -4,6 +4,7 @@
 #include "video.h"
 #include "view.h"
 #include "language.h"
+#include "lid.h"
 #include <3ds.h>
 #include <curl/curl.h>
 #include <errno.h>
@@ -185,7 +186,7 @@ static touchPosition pending_touch;
 static Thread ui_thread;
 static LightLock ui_lock;
 static LightEvent ui_start_event;
-static bool ui_stop, ui_snapshot, ui_paused;
+static bool ui_stop, ui_snapshot, ui_paused, ui_resumed, ui_photos_changed;
 static bool ui_keyboard_pending;
 static uint32_t ui_keyboard_result;
 static aptHookCookie ui_apt_hook;
@@ -199,7 +200,7 @@ static uint32_t ui_camera_width, ui_camera_height;
 static bool ui_camera_pending;
 static uint32_t ui_revision, ui_drawn_revision, ui_media_mask;
 static uint32_t ui_action, ui_issued, ui_consumed, ui_snapshot_ack;
-static char ui_composed[121];
+static char ui_composed[VIEW_DRAFT];
 static bool ui_exit_requested;
 static uint32_t ui_loops, ui_frames, ui_gpu_busy, ui_acks;
 static u64 ui_max_gap, ui_max_ack, ui_max_draw, ui_report_at, ui_wait_started;
@@ -224,6 +225,7 @@ static void scan_input(void) {
 static void ui_suspend(APT_HookType event, void *user) {
     (void)user;
     if (event != APTHOOK_ONSUSPEND && event != APTHOOK_ONSLEEP) return;
+    lid_suspend();
     LightLock_Lock(&ui_lock);
     link_video_pause();
     ui_paused = true;
@@ -236,6 +238,8 @@ static void ui_worker(void *unused) {
     LinkView view;
     static uint8_t photos[VIEW_PHOTO_SIZE];
     uint32_t awaiting=0, deferred=0, revision=0;
+    int scroll=0, drag_start=0;
+    u64 drag_at=0, delete_at=0;
     bool audio_pending=false;
     bool have_view=false, drag=false, dirty=false, busy=false;
     int touch_x=0,touch_y=0,drag_y=0;
@@ -250,9 +254,11 @@ static void ui_worker(void *unused) {
         ++ui_loops;
         if (gap>ui_max_gap) ui_max_gap=gap;
         stop=ui_stop; available=ui_action==0;
-        if (!stop && (ui_paused || ui_keyboard_pending)) {
+        const bool dark = lid_is_closed();
+        if (!stop && (ui_paused || ui_keyboard_pending || dark)) {
+            if (dark) ui_resumed = true;
             LightLock_Unlock(&ui_lock);
-            svcSleepThread(8000000ULL);
+            svcSleepThread(dark ? 50000000ULL : 8000000ULL);
             continue;
         }
         bool keyboard_closed = ui_keyboard_result != 0;
@@ -261,7 +267,9 @@ static void ui_worker(void *unused) {
             ui_keyboard_result = 0;
             dirty = true;
         }
-        bool snapshot=ui_snapshot;
+        const bool resumed = ui_resumed;
+        ui_resumed = false;
+        bool snapshot=ui_snapshot, photos_changed=false;
         bool viewer_update=ui_viewer_pending;
         uint16_t *viewer_pixels=NULL;
         uint32_t viewer_width=0, viewer_height=0;
@@ -273,8 +281,10 @@ static void ui_worker(void *unused) {
             ui_viewer_pending=false;
         }
         if (snapshot) {
-            view=ui_view; revision=ui_revision; memcpy(photos,ui_photos,sizeof photos);
-            ui_snapshot=false; have_view=true;
+            view=ui_view; revision=ui_revision;
+            photos_changed=ui_photos_changed;
+            if (photos_changed) memcpy(photos,ui_photos,sizeof photos);
+            ui_snapshot=ui_photos_changed=false; have_view=true;
             if (awaiting && awaiting == ui_snapshot_ack) {
                 u64 latency=now-awaiting_at;
                 if (latency>ui_max_ack) ui_max_ack=latency;
@@ -290,37 +300,52 @@ static void ui_worker(void *unused) {
             link_ui_set_viewer(viewer_pixels,viewer_width,viewer_height);
             dirty=true;
         }
-        if (snapshot) { link_ui_draw(&view,photos); dirty=true; }
+        if (snapshot) { link_ui_draw(&view,photos_changed ? photos : NULL); dirty=true; }
+        // Another app or the system keyboard may have used the screens.
+        if (resumed || keyboard_closed) { link_ui_invalidate(); dirty=true; }
         hidScanInput();
         touchPosition touch={0};
         if (hidKeysHeld() & KEY_TOUCH) hidTouchRead(&touch);
         uint32_t keys=hidKeysDown(), held=hidKeysHeld();
         // A confirm/cancel press belongs to the applet, not to the chat.
         if (keyboard_closed) keys = held = 0;
-        uint32_t gesture=0;
         if (keys & KEY_START) {
             LightLock_Lock(&ui_lock); ui_exit_requested=true; LightLock_Unlock(&ui_lock);
             keys &= ~KEY_START;
         }
         if ((keys & KEY_TOUCH) && link_ui_scrollable(touch.py)) {
-            drag=true; moved=false; touch_x=touch.px; touch_y=drag_y=touch.py;
+            drag=true; moved=false; touch_x=touch.px; touch_y=drag_y=drag_start=touch.py;
+            drag_at=now;
         }
         if (drag) {
             keys &= ~KEY_TOUCH;
             if (held & KEY_TOUCH) {
-                int delta=(int)touch.py-drag_y;
-                if (have_view && (delta>=24 || delta<=-24)) {
-                    gesture=delta<0?4096:8192;
-                    drag_y=touch.py; moved=true;
+                const int rows=(drag_y-(int)touch.py)/(CHAT_ROW_HEIGHT*3/4);
+                if (have_view && rows) {
+                    scroll+=rows;
+                    drag_y-=rows*(CHAT_ROW_HEIGHT*3/4); moved=true;
                 }
             } else {
                 if (!moved) { keys|=KEY_TOUCH; touch.px=touch_x; touch.py=touch_y; }
+                else if (now-drag_at<220) scroll+=drag_y<drag_start ? 4 : -4;
                 drag=false;
             }
         }
         uint32_t directions=KEY_UP|KEY_DOWN|KEY_LEFT|KEY_RIGHT;
         if (keys & directions) repeat_at=now+300;
         else if ((held & directions) && now>=repeat_at) { keys|=held&directions; repeat_at=now+100; }
+        const uint32_t pad=KEY_CPAD_UP|KEY_CPAD_DOWN|KEY_CPAD_LEFT|KEY_CPAD_RIGHT;
+        if (link_ui_list_open()) {
+            if ((keys & KEY_DRIGHT) && (held & KEY_L)) keys |= KEY_L;
+            if (keys & KEY_CPAD_DOWN) ++scroll;
+            if (keys & KEY_CPAD_UP) --scroll;
+            keys &= ~pad;
+        } else scroll=0;
+        if (!(held & KEY_TOUCH) && link_ui_release()) dirty=true;
+        if (keys & KEY_TOUCH) delete_at=now+400;
+        else if ((held & KEY_TOUCH) && now>=delete_at && link_ui_deleting(touch.px,touch.py)) {
+            keys|=KEY_X; delete_at=now+60;
+        }
         if (have_view) {
             uint32_t action=0;
             // Keep one press while the guest is preparing the next snapshot.
@@ -350,22 +375,28 @@ static void ui_worker(void *unused) {
                                        action==4 ? KEY_LEFT : KEY_RIGHT;
                     action=link_ui_input(direction,0,0);
                 }
-                if (!action) action=gesture?gesture:link_ui_input(keys,touch.px,touch.py);
+                if (!action && scroll) {
+                    const int rows=scroll>100 ? 100 : scroll<-100 ? -100 : scroll;
+                    action=SCROLL_CHATS|(uint32_t)(rows+128);
+                    scroll=0;
+                }
+                if (!action) action=link_ui_input(keys,touch.px,touch.py);
             } else if (!deferred && !link_ui_editing()) {
                 // Coalesce at most one extra scroll intent. Never queue a
                 // row-index tap against a snapshot that is about to change.
-                if (gesture) deferred=gesture;
-                else if (keys & directions) deferred=(keys&KEY_UP)?1:(keys&KEY_DOWN)?2:(keys&KEY_LEFT)?4:8;
+                if ((keys & directions) && !(keys & KEY_DRIGHT)) deferred=(keys&KEY_UP)?1:(keys&KEY_DOWN)?2:(keys&KEY_LEFT)?4:8;
             }
             if (action==2048) dirty=true;
             if (action && action!=2048) {
                 LightLock_Lock(&ui_lock);
-                bool launch_keyboard = action == 512 && link_ui_use_system_keyboard();
+                const bool opening = action == 512 || action == REPLY_ACTION;
+                bool launch_keyboard = opening && link_ui_use_system_keyboard();
                 ui_keyboard_pending = launch_keyboard;
-                ui_action=action;
+                // Bind a reply to the snapshot the user saw before opening the keyboard.
+                ui_action=action==REPLY_ACTION ? REPLY_ACTION|revision : action;
                 ++ui_issued;
                 if (action==16 || action==1024 || action==0x4000 || action==SEARCH_MESSAGES || action==(ATTACH_ACTION|11)) link_ui_draft(ui_composed,sizeof ui_composed);
-                awaiting=(action!=512 && action!=32)?ui_issued:0;
+                awaiting=(!opening && action!=32)?ui_issued:0;
                 ui_wait_started=awaiting?now:0;
                 LightLock_Unlock(&ui_lock);
                 if (launch_keyboard) continue;
@@ -383,6 +414,7 @@ static void ui_worker(void *unused) {
         }
         if (have_view && view.video_state == VIDEO_LOADING && video_kib != link_video_bytes()/1024) {
             video_kib = link_video_bytes()/1024;
+            link_ui_invalidate();
             dirty = true;
         }
         if (dirty) {
@@ -408,7 +440,9 @@ static bool reserve_ui_worker(void) {
         return false;
     LightLock_Init(&ui_lock);
     LightEvent_Init(&ui_start_event, RESET_ONESHOT);
-    ui_stop=ui_snapshot=ui_exit_requested=ui_paused=false;
+    ui_stop=ui_snapshot=ui_exit_requested=ui_paused=ui_resumed=false;
+    memset(ui_photos,0,sizeof ui_photos);
+    ui_photos_changed=true;
     ui_keyboard_pending=false;
     ui_keyboard_result=0;
     ui_revision=ui_drawn_revision=ui_media_mask=0;
@@ -441,9 +475,11 @@ static void check_application_lifecycle(void) {
         // Native cleanup finalizes SQLite and stops graphics and transport.
         wasi_exit(0);
     }
+    if (graphics_active) lid_poll();
     if (graphics_active && ui_paused) {
         LightLock_Lock(&ui_lock);
         ui_paused = false;
+        ui_resumed = true;
         LightLock_Unlock(&ui_lock);
     }
 }
@@ -657,7 +693,7 @@ U32 i3_ctr5_input(wasmModuleInstance *i) {
             ui_max_gap=ui_max_ack=ui_max_draw=0;
         }
         if (action) ui_consumed=ui_issued;
-        bool launch_keyboard = action == 512 && ui_keyboard_pending;
+        bool launch_keyboard = (action == 512 || (action & REPLY_ACTION)) && ui_keyboard_pending;
         LightLock_Unlock(&ui_lock);
         if (launch_keyboard) {
             // Launch on the APT thread. The worker yields ownership of the
@@ -691,13 +727,14 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
         ui_report_at=osGetTime()+5000;
         aptHook(&ui_apt_hook, ui_suspend, NULL);
         graphics_active=true;
+        lid_start();
         LightEvent_Signal(&ui_start_event);
     }
     const LinkView *view=(const LinkView *)link_buffer(i,top,tn);
     const uint8_t *photos=an?link_buffer(i,avatar,an):NULL;
     LightLock_Lock(&ui_lock);
     ui_view=*view; ui_revision=bn;
-    if (photos) memcpy(ui_photos,photos,sizeof ui_photos); else memset(ui_photos,0,sizeof ui_photos);
+    if (photos) { memcpy(ui_photos,photos,sizeof ui_photos); ui_photos_changed=true; }
     ui_snapshot_ack=ui_consumed; ui_snapshot=true;
     LightLock_Unlock(&ui_lock);
 }
@@ -753,6 +790,13 @@ U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
     LightLock_Unlock(&ui_lock);
     return (U32)n;
 }
+U32 i3_ctr9_lidclosed(wasmModuleInstance *i) {
+    (void)i;
+    return lid_is_closed();
+}
+void i3_ctr6_notify(wasmModuleInstance *i, U32 ptr, U32 len, U32 chat) {
+    lid_notify((const char *)link_buffer(i, ptr, len), len, chat);
+}
 static bool should_relink;
 void i3_ctr6_relink(wasmModuleInstance *i) { should_relink = true; }
 
@@ -770,6 +814,8 @@ static int link_session(void) {
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/whats3ds", 0777);
     language_load();
+    lid_load();
+    osSetSpeedupEnable(true);
     unlink(VIDEO_PATH);
     unlink(VIDEO_PART);
     unlink("sdmc:/3ds/whats3ds/media.tmp");
@@ -820,6 +866,7 @@ static int link_session(void) {
     }
     link_video_stop();
     system_closing = aptShouldClose();
+    lid_stop();
     if (ui_thread) {
         if (graphics_active) aptUnhook(&ui_apt_hook);
         LightLock_Lock(&ui_lock);

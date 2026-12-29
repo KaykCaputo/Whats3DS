@@ -34,6 +34,9 @@ static struct {
     bool opened, active;
 } camera;
 static unsigned long camera_length;
+static uint8_t *upload_jpeg, *preview_jpeg;
+static unsigned long upload_length, preview_length;
+enum { upload_side = 1024, upload_quality = 72, upload_untouched = 96 << 10 };
 static bool mic_open, mic_unsigned;
 static size_t voice_length, recording_length;
 static unsigned mic_read_offset, mic_data_size;
@@ -75,8 +78,51 @@ static void scan(const char *path,bool descend) {
     }
     closedir(dir);
 }
+static void forget_upload(void) {
+    free(upload_jpeg);
+    free(preview_jpeg);
+    upload_jpeg = preview_jpeg = NULL;
+    upload_length = preview_length = 0;
+}
+
+static void prepare_upload(void) {
+    if (upload_jpeg || !count || photos[selected].size <= upload_untouched) return;
+    FILE *file = fopen(photos[selected].path, "rb");
+    if (!file) return;
+    const u64 started = osGetTime();
+    if (link_compact_jpeg(file, NULL, 0, upload_side, upload_quality, &upload_jpeg, &upload_length)) {
+        link_diagnostic("Photo prepared: %lu to %lu bytes in %llu ms\n", (unsigned long)photos[selected].size,
+                        upload_length, (unsigned long long)(osGetTime() - started));
+        if (upload_length >= (unsigned long)photos[selected].size) forget_upload();
+    }
+    fclose(file);
+}
+
+static void prepare_preview(void) {
+    if (preview_jpeg) return;
+    enum { side = 100, quality = 50 };
+    if (camera_jpeg || upload_jpeg) {
+        link_compact_jpeg(NULL, camera_jpeg ? camera_jpeg : upload_jpeg, camera_jpeg ? camera_length : upload_length,
+                          side, quality, &preview_jpeg, &preview_length);
+        return;
+    }
+    FILE *file = count ? fopen(photos[selected].path, "rb") : NULL;
+    if (!file) return;
+    link_compact_jpeg(file, NULL, 0, side, quality, &preview_jpeg, &preview_length);
+    fclose(file);
+}
+
+static bool display_photo(void) {
+    FILE *file = count ? fopen(photos[selected].path, "rb") : NULL;
+    if (!file) return false;
+    const U32 size = link_display_jpeg(file);
+    fclose(file);
+    return size != 0;
+}
+
 static void gallery(enum Gallery type) {
     gallery_type=type;
+    forget_upload();
     count=selected=0;
     if(type==Sounds) {
         for(unsigned page=1;page<=10;page++) {
@@ -221,6 +267,7 @@ static bool open_camera(bool front) {
 static bool capture_photo(void) {
     if (atomic_load(&camera.state) != 2) return false;
     stop_camera_worker();
+    forget_upload();
     free(camera_jpeg);
     camera_jpeg = NULL;
     camera_length = 0;
@@ -291,6 +338,7 @@ void link_clear_attachment(void) {
     voice=NULL;
     voice_length=0;
     count=selected=0;
+    forget_upload();
     free(camera_jpeg);
     camera_jpeg = NULL;
     camera_length = 0;
@@ -382,11 +430,11 @@ static U32 encode_recording(void) {
 
 U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     (void)i;
-    if(command >= 0x100 && command-0x100 < count){selected=command-0x100;return count;}
+    if(command >= 0x100 && command-0x100 < count){selected=command-0x100;forget_upload();return count;}
     switch(command) {
     case 1: gallery(Photos); return count;
-    case 2: if(count)selected=(selected+1)%count; return count;
-    case 3: if(count)selected=(selected+count-1)%count; return count;
+    case 2: if(count)selected=(selected+1)%count; forget_upload(); return count;
+    case 3: if(count)selected=(selected+count-1)%count; forget_upload(); return count;
     case 4: case 11:
         return open_camera(command == 11);
     case 13: {
@@ -396,6 +444,7 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     }
     case 14: return capture_photo();
     case 15: gallery(Sounds); return count;
+    case 16: return display_photo();
     case 5: {
         link_clear_attachment();
         if (!mic_memory) return 0;
@@ -463,7 +512,23 @@ U32 i3_ctr10_attachread(wasmModuleInstance *i,U32 kind,U32 ptr,U32 size) {
         memcpy(link_buffer(i, ptr, size), camera_jpeg, size);
         return size;
     }
+    if (kind == 7) {
+        prepare_preview();
+        if (!ptr) return preview_length;
+        if (!preview_jpeg || size != preview_length) return 0;
+        memcpy(link_buffer(i, ptr, size), preview_jpeg, size);
+        return size;
+    }
     if(!count)return 0;
+    if (kind == 1 && gallery_type == Photos) {
+        prepare_upload();
+        if (upload_jpeg) {
+            if (!ptr) return upload_length;
+            if (size != upload_length) return 0;
+            memcpy(link_buffer(i, ptr, size), upload_jpeg, size);
+            return size;
+        }
+    }
     unsigned photo_index=selected;
     if(kind>=4 && kind<=6) {
         int index=(int)selected+(int)kind-5;

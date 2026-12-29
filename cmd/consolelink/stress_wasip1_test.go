@@ -144,6 +144,15 @@ func TestStressMockedHardware(t *testing.T) {
 		default:
 			t.Fatal("attachment did not enter the send queue")
 		}
+		if kind == 1 {
+			if a.mode != attachClosed || !a.photoPending {
+				t.Fatal("the photo upload kept the chat busy")
+			}
+			a.results <- attachmentResult{photo: true}
+			if message, changed := a.tick(); !changed || message != "Photo sent" || a.photoPending {
+				t.Fatalf("photo result = %q, %v", message, changed)
+			}
+		}
 		if kind != 2 {
 			a.close()
 		}

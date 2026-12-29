@@ -101,12 +101,15 @@ type attachmentJob struct {
 	sticker       *waE2E.StickerMessage
 	attempt       uint64
 	deadline      time.Time
+	thumbnail     []byte
+	photo         bool
 }
 
 type attachmentResult struct {
 	data    []byte
 	err     error
 	attempt uint64
+	photo   bool
 }
 
 type stickerRequest struct {
@@ -177,6 +180,12 @@ type attachments struct {
 	paused                                 bool
 	progress                               uint8
 	playTarget                             inbox.MediaKey
+	lastVoice                              []byte
+	lastVoiceKey                           inbox.MediaKey
+	photoPending                           bool
+	photoFailed                            bool
+	photoChat, photoCaption                string
+	photoStamp                             int64
 	thumbnails                             [inbox.ViewMediaSlots][]byte
 	camera                                 bool
 	cameraFront                            bool
@@ -192,17 +201,28 @@ func (a *attachments) run(ctx context.Context, c *whatsmeow.Client, s inbox.Stor
 		case <-ctx.Done():
 			return
 		case job := <-a.jobs:
-			result := attachmentResult{attempt: job.attempt}
+			result := attachmentResult{attempt: job.attempt, photo: job.photo}
 			parent, cancel := ctx, func() {}
 			if !job.deadline.IsZero() {
 				parent, cancel = context.WithDeadline(ctx, job.deadline)
 			}
-			result.err = feed.withBudget(parent, 60*time.Second, func(work context.Context) error {
-				if job.key.ID != "" {
+			if job.key.ID != "" {
+				download := func(work context.Context) error {
 					var err error
 					result.data, err = whatsapp.DownloadVoice(work, c, s, job.key)
 					return err
 				}
+				result.err = feed.withTurn(parent, 20*time.Second, download, download)
+				cancel()
+				select {
+				case a.results <- result:
+				case <-ctx.Done():
+					clear(result.data)
+					return
+				}
+				continue
+			}
+			send := func(work context.Context) error {
 				if job.kind == 3 {
 					fmt.Println("Uploading voice message")
 					if nativeMediaFile(mediaOpen, nil, 0, 0) != 0 {
@@ -214,8 +234,20 @@ func (a *attachments) run(ctx context.Context, c *whatsmeow.Client, s inbox.Stor
 				if job.kind == 2 {
 					return whatsapp.SendSticker(work, c, s, job.chat, job.data, job.sticker)
 				}
-				return whatsapp.SendAttachment(work, c, s, job.chat, job.caption, job.kind, job.seconds, job.data)
-			})
+				return whatsapp.SendAttachment(work, c, s, job.chat, job.caption, job.kind, job.seconds, job.data, job.thumbnail)
+			}
+			if job.kind == 2 {
+				result.err = feed.withBudget(parent, 60*time.Second, send)
+			} else {
+				// Return nil so the scheduler cannot retry a failed upload.
+				once := func(work context.Context) error {
+					result.err = send(work)
+					return nil
+				}
+				if err := feed.withTurn(parent, 45*time.Second, once, once); err != nil {
+					result.err = err
+				}
+			}
 			cancel()
 			clear(job.data)
 			select {
@@ -258,6 +290,18 @@ func readAttachmentThumbnail(index uint32) []byte {
 func (a *attachments) loadThumbnails() {
 	for i := range a.thumbnails {
 		a.thumbnails[i] = readAttachmentThumbnail(uint32(i))
+	}
+}
+
+func (a *attachments) stepThumbnails(next bool) {
+	if a.thumbnails[0] == nil || a.thumbnails[1] == nil || a.thumbnails[2] == nil {
+		a.loadThumbnails()
+	} else if next {
+		a.thumbnails[0], a.thumbnails[1] = a.thumbnails[1], a.thumbnails[2]
+		a.thumbnails[2] = readAttachmentThumbnail(2)
+	} else {
+		a.thumbnails[2], a.thumbnails[1] = a.thumbnails[1], a.thumbnails[0]
+		a.thumbnails[0] = readAttachmentThumbnail(0)
 	}
 }
 
@@ -647,6 +691,16 @@ func (a *attachments) stopPlayer() {
 	a.playing, a.paused, a.progress = false, false, 0
 }
 
+func (a *attachments) replay(key inbox.MediaKey) bool {
+	if a.loading || len(a.lastVoice) == 0 || a.lastVoiceKey != key {
+		return false
+	}
+	a.stopPlayer()
+	a.playTarget = key
+	a.playing = voiceBegin(unsafe.SliceData(a.lastVoice), uint32(len(a.lastVoice))) != 0
+	return a.playing
+}
+
 func (a *attachments) togglePlayer() {
 	switch attachmentCommand(12) {
 	case 1:
@@ -695,6 +749,10 @@ func (a *attachments) recordDone() {
 }
 
 func (a *attachments) preview(ctx context.Context) bool {
+	if !a.camera && attachmentCommand(16) != 0 {
+		a.mode, a.label = attachPreview, ""
+		return true
+	}
 	data := readAttachment(1)
 	defer clear(data)
 	image, err := decodeOriginalPhoto(ctx, data, 640*640)
@@ -836,6 +894,21 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 				break
 			}
 			a.stopPlayer()
+			if a.kind == 1 {
+				if a.photoPending {
+					clear(data)
+					a.label = "Previous send still active"
+					break
+				}
+				thumbnail := readAttachment(7)
+				a.close()
+				a.photoPending, a.photoFailed = true, false
+				a.photoChat, a.photoCaption, a.photoStamp = a.chat, caption, serverNow(time.Now())
+				a.jobs <- attachmentJob{chat: a.chat, caption: caption, data: data, thumbnail: thumbnail, kind: 1,
+					photo: true, deadline: time.Now().Add(3 * time.Minute)}
+				a.label = "Sending photo..."
+				break
+			}
 			a.previous, a.mode, a.label = a.mode, attachSending, "Sending..."
 			a.jobs <- attachmentJob{chat: a.chat, caption: caption, data: data, kind: a.kind, seconds: a.seconds}
 		case attachRecording:
@@ -886,7 +959,7 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 		nativeViewer(nil, 0, 0, 0)
 		if a.kind == 1 {
 			a.mode = attachFiles
-			a.loadThumbnails()
+			a.stepThumbnails(action == 7)
 		}
 		a.preview(ctx)
 	case 9:
@@ -902,7 +975,7 @@ func (a *attachments) action(ctx context.Context, action uint32, selected, capti
 		}
 	case 11:
 		a.close()
-		var draft [121]byte
+		var draft [inbox.ViewDraft]byte
 		n := compose(&draft[0], uint32(len(draft)))
 		if n > 0 && n < int32(len(draft)) {
 			return string(draft[:n])
@@ -1021,6 +1094,18 @@ func (a *attachments) tick() (string, bool) {
 		}
 		return "", true
 	case result := <-a.results:
+		if result.photo {
+			a.photoPending = false
+			switch {
+			case result.err == nil:
+				return "Photo sent", true
+			case errors.Is(result.err, whatsapp.ErrLocalAfterSend):
+				return "Sent. Could not save on this 3DS.", true
+			}
+			fmt.Printf("Photo send: %v\n", result.err)
+			a.photoFailed = true
+			return "Could not send photo. Try again.", true
+		}
 		if result.attempt != 0 {
 			if result.attempt != a.stickerUpload {
 				clear(result.data)
@@ -1033,7 +1118,13 @@ func (a *attachments) tick() (string, bool) {
 			if len(result.data) > 0 {
 				a.playing = voiceBegin(unsafe.SliceData(result.data), uint32(len(result.data))) != 0
 			}
-			clear(result.data)
+			clear(a.lastVoice)
+			a.lastVoice = nil
+			if a.playing && len(result.data) <= 128<<10 {
+				a.lastVoice, a.lastVoiceKey = result.data, a.playTarget
+			} else {
+				clear(result.data)
+			}
 			if a.playing {
 				return "", true
 			}

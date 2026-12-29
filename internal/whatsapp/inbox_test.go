@@ -33,7 +33,7 @@ func TestDeletedChatDoesNotReturnWithHistory(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	account := types.NewJID("123", types.DefaultUserServer)
@@ -44,7 +44,7 @@ func TestDeletedChatDoesNotReturnWithHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	base := time.Now().Add(-time.Hour).Unix()
 	deliver := func(id string, stamp int64) {
@@ -98,7 +98,7 @@ func TestDeletingMessagePreservesPinnedConversationOrder(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestVisibleEmbeddedPreviewWorksOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -197,7 +197,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	account := types.NewJID("123", types.DefaultUserServer)
@@ -207,7 +207,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	base := time.Now().Add(-time.Hour).Unix()
 	assertUnread := func(want int) {
@@ -262,7 +262,7 @@ func TestInboxLoadsWholeMessageInBoundedWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -313,7 +313,7 @@ func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T
 	chat := types.NewJID("456", types.DefaultUserServer)
 	client := NewClient(&store.Device{ID: &account}, nil)
 	var storageErr error
-	handler := AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { storageErr = err })
+	handler := AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { storageErr = err }, nil)
 	defer client.RemoveEventHandler(handler)
 	event := &events.Message{
 		Info: types.MessageInfo{ID: "sticker", MessageSource: types.MessageSource{Chat: chat}},
@@ -326,7 +326,7 @@ func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T
 	if !dispatch(event) || storageErr == nil {
 		t.Fatal("acknowledged a failed inbox write")
 	}
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: account.String()}
@@ -360,7 +360,7 @@ func TestHistoryRetentionPreservesPinnedOrderAndRecentMessages(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`); err != nil {
 		t.Fatal(err)
@@ -392,7 +392,7 @@ CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	historyMessage := func(id string, stamp int64) *waHistorySync.HistorySyncMsg {
 		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
 			Key:     &waCommon.MessageKey{RemoteJID: new(pinned), ID: new(id), FromMe: new(false)},
@@ -485,7 +485,7 @@ func TestStickerFavoriteRemovalSurvivesHistoryReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -531,7 +531,7 @@ func TestFavoriteStickersKeepCatalogOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -563,7 +563,7 @@ func TestStickerPickerCatalogFromLinkedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +574,7 @@ CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	meta := func(id byte, stamp int64) *waHistorySync.StickerMetadata {
 		return &waHistorySync.StickerMetadata{FileSHA256: bytes.Repeat([]byte{id}, 32),
@@ -674,7 +674,7 @@ func TestRevokedMessagesStayRemovedAfterSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
@@ -685,7 +685,7 @@ CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	emit := func(event any) {
 		t.Helper()
 		if client.DangerousInternals().DispatchEvent(event) {
@@ -743,7 +743,7 @@ func TestLiveTextRepliesSurviveReopen(t *testing.T) {
 	db := open()
 	// Start with the pre-reply schema, as an existing installation would.
 	if _, err := db.Exec(`
-CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT);
 CREATE TABLE ui_messages(account TEXT,jid TEXT,id TEXT,sender TEXT,sender_jid TEXT DEFAULT '',body TEXT,stamp INTEGER,outgoing INTEGER,PRIMARY KEY(account,jid,id));
@@ -761,7 +761,7 @@ INSERT INTO whatsmeow_contacts VALUES('123:4@s.whatsapp.net','222@s.whatsapp.net
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &me, LID: lid}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	deliver := func(chat types.JID, id string, info *waE2E.ContextInfo) {
 		t.Helper()
 		e := &events.Message{
@@ -839,5 +839,65 @@ func TestVideoPreviewPrivacy(t *testing.T) {
 				t.Fatal("video descriptor or preview missing")
 			}
 		})
+	}
+}
+
+func TestOutgoingTextReplies(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`CREATE TABLE ui_messages(account,jid,id,outgoing,sender_jid,body)`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	s := inbox.Store{DB: db, Account: "me"}
+	account := types.NewJID("123", types.DefaultUserServer)
+	account.Device = 4
+	device := &store.Device{ID: &account, LID: types.NewJID("567", types.HiddenUserServer)}
+	person := types.NewJID("456", types.DefaultUserServer)
+	group := types.NewJID("999", types.GroupServer)
+	lid := types.NewJID("654", types.HiddenUserServer)
+	plain, local, err := outgoingText(ctx, s, device, person, "hi", "")
+	if err != nil || plain.GetConversation() != "hi" || local.QuoteID != "" {
+		t.Fatalf("plain message: %v", err)
+	}
+	for _, tc := range []struct {
+		id             string
+		chat           types.JID
+		mine           bool
+		sender, author string
+	}{
+		{"direct", person, false, "", person.String()},
+		{"group", group, false, person.String(), person.String()},
+		{"self", group, true, "", account.ToNonAD().String()},
+		{"hidden", lid, true, "", device.LID.String()},
+	} {
+		if _, err := db.Exec("INSERT INTO ui_messages VALUES(?,?,?,?,?,?)", "me", tc.chat.String(), tc.id, tc.mine, tc.sender, "Olá\nMundo"); err != nil {
+			t.Fatal(err)
+		}
+		msg, saved, err := outgoingText(ctx, s, device, tc.chat, "resposta", tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := msg.GetExtendedTextMessage()
+		info := text.GetContextInfo()
+		if text.GetText() != "resposta" || info.GetStanzaID() != tc.id || info.GetParticipant() != tc.author || info.GetQuotedMessage().GetConversation() != "Olá\nMundo" {
+			t.Errorf("%s: %v", tc.id, text)
+		}
+		echo := inboxMessage(tc.chat.String(), device, &events.Message{Message: msg})
+		if saved.QuoteText != "Olá Mundo" || saved.QuoteID != tc.id || saved.QuoteJID != echo.QuoteJID || saved.QuoteText != echo.QuoteText || (saved.QuoteJID == inbox.QuoteSelf) != tc.mine {
+			t.Errorf("%s: inconsistent quote %+v", tc.id, saved)
+		}
+	}
+	if _, err := db.Exec("INSERT INTO ui_messages VALUES ('me',?,'unknown',0,'','hello'),('other',?,'foreign',0,'','hello'),('me',?,'once',0,'',?)", group.String(), group.String(), group.String(), ViewOncePhoto); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"direct", "unknown", "foreign", "missing", "once"} {
+		if m, _, err := outgoingText(ctx, s, device, group, "no", id); err != ErrReplyUnavailable || m != nil {
+			t.Errorf("quoted invalid target %s: %v", id, err)
+		}
 	}
 }

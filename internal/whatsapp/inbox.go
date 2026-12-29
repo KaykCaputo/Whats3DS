@@ -101,7 +101,7 @@ func revokedMessageID(message *waE2E.Message) string {
 	return ""
 }
 
-func save(ctx context.Context, s inbox.Store, q inbox.Execer, device *store.Device, e *events.Message, live bool) error {
+func save(ctx context.Context, s inbox.Store, q inbox.Execer, device *store.Device, e *events.Message, live bool, inserted *string) error {
 	if e == nil || !supported(e.Info.Chat) {
 		return nil
 	}
@@ -122,8 +122,12 @@ func save(ctx context.Context, s inbox.Store, q inbox.Execer, device *store.Devi
 			return err
 		}
 	}
-	if err := s.Save(ctx, q, inboxMessage(j, device, e), live); err != nil {
+	created, err := s.SaveNew(ctx, q, inboxMessage(j, device, e), live)
+	if err != nil {
 		return err
+	}
+	if created && inserted != nil {
+		*inserted = j
 	}
 	if err := captureMedia(ctx, s, q, e, false); err != nil {
 		return err
@@ -192,8 +196,12 @@ func deleteConversation(ctx context.Context, s inbox.Store, jid types.JID, messa
 	})
 }
 
+func incoming(e *events.Message) bool {
+	return !e.Info.IsFromMe && supported(e.Info.Chat) && revokedMessageID(e.Message) == "" && messageBody(e) != ""
+}
+
 // AttachInbox registers before connection so early history and messages are not lost.
-func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error)) uint32 {
+func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error), arrived func(jid string)) uint32 {
 	var stickerHistoryMu sync.Mutex
 	var stickerNotification *waE2E.HistorySyncNotification
 	var stickerAccount string
@@ -210,7 +218,14 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				return true
 			}
 			once.Remember(e)
-			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, c.Store, e, true) })
+			var inserted string
+			err = transaction(ctx, db, func(tx *sql.Tx) error {
+				inserted = ""
+				return save(ctx, s, tx, c.Store, e, true, &inserted)
+			})
+			if err == nil && inserted != "" && arrived != nil && incoming(e) {
+				arrived(inserted)
+			}
 		case *events.AppState:
 			if len(e.Index) >= 2 && e.Index[0] == appstate.IndexFavoriteSticker {
 				err = applyStickerFavorite(ctx, s, e.Index[1], e.GetStickerAction(), e.GetTimestamp())
@@ -528,6 +543,14 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 			if supported(e.JID) {
 				err = s.Name(ctx, db, e.JID.ToNonAD().String(), e.NewBusinessName, 3)
 			}
+		case *events.GroupInfo:
+			if supported(e.JID) && e.Name != nil {
+				err = s.Name(ctx, db, e.JID.String(), e.Name.Name, 4)
+			}
+		case *events.JoinedGroup:
+			if supported(e.JID) {
+				err = s.Name(ctx, db, e.JID.String(), e.GroupName.Name, 4)
+			}
 		case *events.Picture:
 			if supported(e.JID) {
 				err = s.SetAvatar(ctx, e.JID.ToNonAD().String(), nil, 0)
@@ -621,24 +644,47 @@ func SyncContacts(ctx context.Context, _ *whatsmeow.Client, s inbox.Store) error
 		runtime.Gosched()
 	}
 }
-func SyncGroups(ctx context.Context, c *whatsmeow.Client, s inbox.Store) error {
-	groups, err := c.GetJoinedGroups(ctx)
-	if err != nil {
-		return err
-	}
-	return transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		for _, g := range groups {
-			if err := s.Name(ctx, tx, g.JID.String(), g.Name, 4); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
 
 var ErrLocalAfterSend = errors.New("sent, but local storage failed")
 
-func Send(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, text string) error {
+var ErrReplyUnavailable = errors.New("message unavailable")
+
+func outgoingText(ctx context.Context, s inbox.Store, device *store.Device, chat types.JID, text, replyID string) (*waE2E.Message, inbox.Message, error) {
+	local := inbox.Message{JID: chat.String(), Body: text, Sender: "You", Outgoing: true}
+	if replyID == "" {
+		return &waE2E.Message{Conversation: &text}, local, nil
+	}
+	var mine bool
+	var participant, body string
+	err := s.DB.QueryRowContext(ctx, `SELECT outgoing,sender_jid,substr(body,1,?) FROM ui_messages
+WHERE account=? AND jid=? AND id=?`, inbox.ViewQuote-1, s.Account, local.JID, replyID).Scan(&mine, &participant, &body)
+	if err != nil || body == "" || body == ViewOncePhoto || body == "[View-once media]" {
+		return nil, local, ErrReplyUnavailable
+	}
+	author := chat.ToNonAD()
+	if mine {
+		author = device.GetJID().ToNonAD()
+		if chat.Server == types.HiddenUserServer && !device.GetLID().IsEmpty() {
+			author = device.GetLID().ToNonAD()
+		}
+	} else if chat.Server == types.GroupServer {
+		author, err = types.ParseJID(participant)
+		author = author.ToNonAD()
+	}
+	if err != nil || !supported(author) || author.Server == types.GroupServer {
+		return nil, local, ErrReplyUnavailable
+	}
+	participant = author.String()
+	local.QuoteID, local.QuoteJID = replyID, participant
+	if mine {
+		local.QuoteJID = inbox.QuoteSelf
+	}
+	local.QuoteText = inbox.Limit(strings.Join(strings.Fields(body), " "), inbox.ViewQuote-1)
+	info := &waE2E.ContextInfo{StanzaID: &replyID, Participant: &participant, QuotedMessage: &waE2E.Message{Conversation: &body}}
+	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &text, ContextInfo: info}}, local, nil
+}
+
+func Send(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, text, replyID string) error {
 	j, err := types.ParseJID(jid)
 	if err != nil || !supported(j) {
 		return fmt.Errorf("invalid recipient")
@@ -650,12 +696,17 @@ func Send(ctx context.Context, c *whatsmeow.Client, s inbox.Store, jid, text str
 	if !c.IsLoggedIn() {
 		return fmt.Errorf("not connected")
 	}
-	res, err := c.SendMessage(ctx, j, &waE2E.Message{Conversation: &text})
+	message, local, err := outgoingText(ctx, s, c.Store, j, text, replyID)
+	if err != nil {
+		return err
+	}
+	res, err := c.SendMessage(ctx, j, message)
 	if err != nil {
 		return err
 	}
 	err = transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		return s.Save(ctx, tx, inbox.Message{JID: jid, ID: res.ID, Body: text, Sender: "You", Stamp: res.Timestamp.Unix(), Outgoing: true}, false)
+		local.ID, local.Stamp = res.ID, res.Timestamp.Unix()
+		return s.Save(ctx, tx, local, false)
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrLocalAfterSend, err)

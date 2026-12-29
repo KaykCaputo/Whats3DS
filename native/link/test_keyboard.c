@@ -20,9 +20,14 @@ int main(void) {
     }
     char draft[LIMIT + 1] = "";
     assert(keyboard_append(draft, keyboard_row(ACCENTS, true, 0)[7]));
-    assert(keyboard_append(draft, keyboard_row(ACCENTS, false, 0)[3]));
+    assert(keyboard_append(draft, keyboard_row(ACCENTS, false, 2)[0]));
     assert(keyboard_append(draft, keyboard_row(LETTERS, false, 0)[8]));
     assert(!strcmp(draft, "Ção"));
+    assert(!strcmp(keyboard_row(LETTERS, false, 1)[9], "ñ"));
+    assert(!strcmp(keyboard_row(LETTERS, true, 1)[9], "Ñ"));
+    assert(keyboard_left(keyboard_row(LETTERS, false, 1)) == 0);
+    assert(keyboard_sentence_start("") && keyboard_sentence_start("Hola. ") && keyboard_sentence_start("¿Vienes? "));
+    assert(!keyboard_sentence_start("Hola") && !keyboard_sentence_start("Hola ") && !keyboard_sentence_start("3.5"));
     memset(draft, 'a', LIMIT - 2);
     draft[LIMIT - 2] = 0;
     assert(keyboard_append(draft, "é"));

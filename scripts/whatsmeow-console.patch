@@ -1916,3 +1916,15 @@
 +func copyConsoleMedia(dst io.Writer, src io.Reader) (int64, error) {
 +	return io.CopyBuffer(dst, src, make([]byte, 8<<10))
 +}
+--- /dev/null
++++ b/console_clock.go
+@@ -0,0 +1,9 @@
++package whatsmeow
++
++import "time"
++
++// ConsoleServerTimeOffset returns how far WhatsApp's clock is ahead of the
++// local one. The 3DS keeps local time only, so this reveals its time zone.
++func (cli *Client) ConsoleServerTimeOffset() time.Duration {
++	return time.Duration(cli.serverTimeOffset.Load())
++}

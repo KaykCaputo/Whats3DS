@@ -56,7 +56,7 @@ func TestSnapshotQuoteFields(t *testing.T) {
 	const excerpt = author + ViewSender
 	const self = excerpt + ViewQuote
 	const stride = ViewBodyBytes + 2*ViewSender + ViewQuote + 8
-	if len(packet) != ViewSize || string(packet[author:author+5]) != "Maya\x00" || string(packet[excerpt:excerpt+11]) != "Which one?\x00" || packet[self] != 0 || string(packet[self+1:self+6]) != "10:00" || packet[self+stride] != 1 {
+	if len(packet) != ViewSize || ViewSize != 6897 || string(packet[author:author+5]) != "Maya\x00" || string(packet[excerpt:excerpt+11]) != "Which one?\x00" || packet[self] != 0 || string(packet[self+1:self+6]) != "10:00" || packet[self+stride] != 1 {
 		t.Fatal("quote fields do not match the native message layout")
 	}
 }
@@ -70,7 +70,7 @@ func TestVideoSnapshot(t *testing.T) {
 			t.Errorf("message %d flags %#x, want %#x", i, got, want)
 		}
 	}
-	if len(packet) != 6267 || packet[len(packet)-11] != 2 {
+	if len(packet) != 6897 || packet[len(packet)-11] != 2 {
 		t.Fatal("native video state offset mismatch")
 	}
 }

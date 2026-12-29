@@ -18,7 +18,7 @@ func TestSearchMessages(t *testing.T) {
 	}
 	defer db.Close()
 	ctx := t.Context()
-	if _, err = db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err = db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := Store{DB: db, Account: "me"}
@@ -34,16 +34,16 @@ func TestSearchMessages(t *testing.T) {
 	}
 	add("other", "here", "5", "hello")
 	add("me", "elsewhere", "5", "hello")
-	for _, id := range []string{"1", "2", "3"} {
+	for _, id := range []string{"0", "1", "2", "3"} {
 		add("me", "here", id, "hello "+id)
 	}
 	add("me", "here", "4", strings.Repeat("界", ViewBodyRunes*2+1)+"Hello 100%_\nthere"+strings.Repeat("x", 4096))
 	hits, more, err := s.SearchMessages(ctx, "here", " hello ", 0)
-	if err != nil || !more || len(hits) != 3 || hits[0].ID != "4" || hits[0].Part != 2 || !hits[0].Outgoing || hits[1].Sender != "Ana" || !strings.Contains(hits[0].Excerpt, "Hello 100%_ there") || len(hits[0].Excerpt) > 400 {
+	if err != nil || !more || len(hits) != ViewRows || hits[0].ID != "4" || hits[0].Part != 2 || !hits[0].Outgoing || hits[1].Sender != "Ana" || !strings.Contains(hits[0].Excerpt, "Hello 100%_ there") || len(hits[0].Excerpt) > 400 {
 		t.Fatalf("first page %+v more=%v err=%v", hits, more, err)
 	}
-	last, more, err := s.SearchMessages(ctx, "here", "hello", 3)
-	if err != nil || more || len(last) != 1 || last[0].ID != "1" {
+	last, more, err := s.SearchMessages(ctx, "here", "hello", ViewRows)
+	if err != nil || more || len(last) != 1 || last[0].ID != "0" {
 		t.Fatalf("last page %+v more=%v err=%v", last, more, err)
 	}
 	for query, want := range map[string]int{"%_": 1, " ": 0, "missing": 0} {

@@ -45,7 +45,7 @@ To disconnect, open **⋮ → Settings → Unlink device**.
 
 ### Language
 
-Open **⋮ → Settings → Language** and tap the language name or press left or right on the D-pad. Choose **Português (Brasil)** for Brazilian Portuguese. The change takes effect right away and stays on the SD card. To switch back, open **⋮ → Configurações → Idioma** and choose **English**.
+Whats3DS starts in the language of the HOME Menu when it can. To change it, open **⋮ → Settings → Language** and tap the language name or press left or right on the D-pad. Choose **Português (Brasil)** for Brazilian Portuguese. The change takes effect right away and stays on the SD card. To switch back, open **⋮ → Configurações → Idioma** and choose **English**.
 
 To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-language).
 
@@ -53,9 +53,15 @@ To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-
 
 Tap **⋮ → Settings → Theme** to switch between **Dark** and **Light**. Whats3DS starts in dark mode and saves your choice on the SD card.
 
+### Notifications
+
+Under **⋮ → Settings → Notifications**, choose **With the lid closed**. Leave Whats3DS open and close the lid. When a message arrives, the LED blinks green and the HOME Menu shows the chat name. Muted and archived chats stay quiet. Messages stay unread while the lid is closed.
+
+Notifications are off by default. Keeping Wi-Fi on uses more battery than sleep mode. If the battery runs low and the charger is unplugged, the console can sleep. Notifications stop when you close Whats3DS or start another game.
+
 ### Keyboard
 
-Tap **Áé** on the Whats3DS keyboard to type an accented letter. Tap **Shift** for uppercase. After you pick a letter, the regular keys return.
+The Whats3DS keyboard has **ñ**, comma, period and question mark next to the letters. Tap **áé** to type an accented letter. Tap the arrow for uppercase, **¿** and **¡**. After you pick a letter, the regular keys return. Hold the delete key to clear text quickly.
 
 To use the console keyboard for messages and searches, tap **⋮ → Settings → Keyboard** and select **3DS system**. Your choice is saved on the SD card. **Done** returns to the chat with your draft ready to review. Tap the send arrow to send it.
 
@@ -65,11 +71,13 @@ Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
 
 | Where | Control | What it does |
 | --- | --- | --- |
-| Chat list | Drag up or down, then tap a chat | Scroll through your chats and open one. |
+| Chat list | Drag up or down or use the **Circle Pad**, then tap a chat | Scroll through your chats and open one. |
+| Chat list | **Archived** | See the chats you archived on your phone. They stay out of the other lists. |
 | Chat list | **Search** → **Name or phone number** | Find a chat by name or phone number. |
 | Open chat | **Search** → **Search this chat** | Search messages saved on the SD card. Tap a match to jump to it, use **L** / **R** to change pages or **B** to go back. |
 | Chat | **D-pad Up / Down** | Read older or newer messages, or scroll through a long message. |
-| Chat | **D-pad Left / Right** | Jump back or forward six messages at a time. |
+| Chat | **D-pad Right** | Reply to the bottom message on the top screen. **B** cancels the reply and keeps your text as a draft. |
+| Chat | **D-pad Left / L + D-pad Right** | Jump back or forward six messages at a time. |
 | Chat | **SELECT** | Ask your phone for older messages in this chat. |
 | Chat | **X** | Refresh your chats and retry missing photos. |
 | Chat | **Star** | Star the bottom message on the top screen. If it's a sticker, it also goes into Favorites. |
@@ -100,7 +108,7 @@ Tap the camera icon to open the viewfinder. Choose the front or rear camera, the
 
 To send a Nintendo 3DS Sound recording, save it to an SD card page in Nintendo 3DS Sound. In a chat, tap the smiley face, then **3DS Sound**. Use **Left/Right** to browse newest first, **A** to send, or **B** to cancel. The picker shows the page, filename, and duration. Whats3DS sends the original M4A as an audio file. Local playback is limited to Opus voice messages.
 
-Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
+Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. Photos over 96 KB are sent as a smaller copy of up to 1024 pixels, without their location data. The file on the SD card stays as it is. Photos upload in the background, so you can keep reading and writing. When the message field is empty, the send button becomes a microphone for recording a voice message.
 
 Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
 
@@ -130,7 +138,9 @@ Run `make cia` to also build `build/whats3ds.cia`.
 
 Everything runs on the 3DS itself. Whats3DS uses Whatsmeow to connect directly to WhatsApp as a linked device, with end-to-end encryption for messages. There's no server of mine sitting between your console and WhatsApp.
 
-Older photo thumbnails are removed as new ones arrive and made again when you scroll back to them. Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
+Whats3DS keeps the latest 300 cached thumbnails per account and rebuilds older ones when you scroll back. Video previews without an embedded copy are kept. Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
+
+The inbox, audio and notification improvements were adapted from [Pollinor1’s Whats3DS fork](https://github.com/Pollinor1/Whats3DS).
 
 ## Troubleshooting
 
