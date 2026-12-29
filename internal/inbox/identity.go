@@ -28,17 +28,32 @@ func Canonical(ctx context.Context, q Execer, jid string) (string, error) {
 	return pn + "@s.whatsapp.net", nil
 }
 
-const aliasPairs = `SELECT c.jid, m.pn||'@s.whatsapp.net' FROM ui_chats c JOIN whatsmeow_lid_map m ON m.lid=substr(c.jid,1,instr(c.jid,'@')-1) WHERE c.account=? AND c.jid LIKE '%@lid' AND m.pn<>'' LIMIT 1`
+const aliasPairs = `SELECT m.lid||'@lid' FROM whatsmeow_lid_map m WHERE m.pn<>'' AND (
+EXISTS(SELECT 1 FROM ui_chats WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_pin_overrides WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_history_pins WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_read_state WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_receipts WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_media WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_messages WHERE account=?1 AND jid=m.lid||'@lid') OR
+EXISTS(SELECT 1 FROM ui_deletions WHERE account=?1 AND jid=m.lid||'@lid')) LIMIT 1`
+const mergeOverrides = `INSERT INTO ui_pin_overrides(account,jid,pinned,stamp)
+SELECT account,?,pinned,stamp FROM ui_pin_overrides WHERE account=? AND jid=?
+ON CONFLICT(account,jid) DO UPDATE SET pinned=excluded.pinned,stamp=excluded.stamp
+WHERE excluded.stamp>ui_pin_overrides.stamp OR (excluded.stamp=ui_pin_overrides.stamp AND excluded.pinned<ui_pin_overrides.pinned)`
+const mergeDeletions = `INSERT INTO ui_deletions(account,jid,id,stamp)
+SELECT account,?,id,stamp FROM ui_deletions WHERE account=? AND jid=?
+ON CONFLICT(account,jid,id) DO UPDATE SET stamp=max(ui_deletions.stamp,excluded.stamp)`
 const mergeChat = `INSERT INTO ui_chats(account,jid,name,rank,updated,unread,avatar,avatar_checked)
  SELECT account,?,name,rank,updated,unread,avatar,avatar_checked FROM ui_chats WHERE account=? AND jid=?
  ON CONFLICT(account,jid) DO UPDATE SET
  name=CASE WHEN excluded.name<>'' AND (ui_chats.name='' OR excluded.rank>ui_chats.rank) THEN excluded.name ELSE ui_chats.name END,
  rank=max(ui_chats.rank,excluded.rank),updated=max(ui_chats.updated,excluded.updated),
  unread=max(ui_chats.unread,excluded.unread),
- avatar=CASE WHEN excluded.avatar_checked>ui_chats.avatar_checked THEN excluded.avatar ELSE ui_chats.avatar END,
+ avatar=CASE WHEN ui_chats.avatar IS NULL OR (excluded.avatar IS NOT NULL AND excluded.avatar_checked>ui_chats.avatar_checked) THEN excluded.avatar ELSE ui_chats.avatar END,
  avatar_checked=max(ui_chats.avatar_checked,excluded.avatar_checked)`
 const mergeMessages = `INSERT OR IGNORE INTO ui_messages(account,jid,id,sender,sender_jid,body,stamp,outgoing,quote_id,quote_jid,quote_text) SELECT account,?,id,sender,sender_jid,body,stamp,outgoing,quote_id,quote_jid,quote_text FROM ui_messages WHERE account=? AND jid=?`
-const mergePins = `INSERT INTO ui_history_pins(account,jid,pin) SELECT account,?,pin FROM ui_history_pins WHERE account=? AND jid=? ON CONFLICT(account,jid) DO UPDATE SET pin=max(ui_history_pins.pin,excluded.pin)`
+const mergePins = `INSERT INTO ui_history_pins(account,jid,pin) SELECT account,?,pin FROM ui_history_pins WHERE account=? AND jid=? ON CONFLICT(account,jid) DO UPDATE SET pin=CASE WHEN ui_history_pins.pin=0 THEN 0 ELSE max(ui_history_pins.pin,excluded.pin) END`
 const deleteAliasPins = `DELETE FROM ui_history_pins WHERE account=? AND jid=?`
 const mergeMedia = `INSERT INTO ui_media(account,jid,id,kind,descriptor,embedded,preview,checked)
 SELECT account,?,id,kind,descriptor,embedded,preview,checked FROM ui_media WHERE account=? AND jid=?
@@ -57,57 +72,41 @@ const deleteAliasMedia = `DELETE FROM ui_media WHERE account=? AND jid=?`
 const deleteAliasMessages = `DELETE FROM ui_messages WHERE account=? AND jid=?`
 const deleteAliasChat = `DELETE FROM ui_chats WHERE account=? AND jid=?`
 
-// Reconcile previously stored aliases after mappings become available. Each
-// pair is migrated atomically; the protocol store is never modified.
 func (s Store) Reconcile(ctx context.Context) error {
-	rows, err := s.DB.QueryContext(ctx, aliasPairs, s.Account)
+	_, err := s.ReconcileOne(ctx)
+	return err
+}
+
+func (s Store) ReconcileOne(ctx context.Context) (bool, error) {
+	var alias string
+	err := s.DB.QueryRowContext(ctx, aliasPairs, s.Account).Scan(&alias)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	var pairs [][2]string
-	for rows.Next() {
-		var p [2]string
-		if err = rows.Scan(&p[0], &p[1]); err != nil {
-			rows.Close()
-			return err
-		}
-		pairs = append(pairs, p)
-	}
-	err = rows.Err()
-	rows.Close()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, p := range pairs {
-		tx, err := s.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		// A mapping may have changed since the scan; resolve it again in the transaction.
-		target, err := Canonical(ctx, tx, p[0])
-		if err == nil && target != p[0] {
-			for _, query := range []string{mergeChat, mergeMessages, mergePins, mergeMedia, mergeReceipts, mergeReadState} {
-				if _, err = tx.ExecContext(ctx, query, target, s.Account, p[0]); err != nil {
-					break
-				}
-			}
-			if err == nil {
-				for _, query := range []string{deleteAliasMessages, deleteAliasChat, deleteAliasPins, deleteAliasMedia, deleteAliasReceipts, deleteAliasReadState} {
-					if _, err = tx.ExecContext(ctx, query, s.Account, p[0]); err != nil {
-						break
-					}
-				}
-			}
-		}
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err = tx.Commit(); err != nil {
-			return err
+	defer tx.Rollback()
+	target, err := Canonical(ctx, tx, alias)
+	if err != nil || target == alias {
+		return false, err
+	}
+	for _, query := range []string{mergeChat, mergeMessages, mergePins, mergeOverrides, mergeMedia, mergeReceipts, mergeReadState, mergeDeletions} {
+		if _, err := tx.ExecContext(ctx, query, target, s.Account, alias); err != nil {
+			return false, err
 		}
 	}
-	return nil
+	for _, query := range []string{deleteAliasMessages, deleteAliasChat, deleteAliasPins, deleteAliasMedia, deleteAliasReceipts, deleteAliasReadState,
+		`DELETE FROM ui_pin_overrides WHERE account=? AND jid=?`, `DELETE FROM ui_deletions WHERE account=? AND jid=?`} {
+		if _, err := tx.ExecContext(ctx, query, s.Account, alias); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 // Explicit refresh retries negative avatar entries without removing cached photos.

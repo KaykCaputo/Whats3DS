@@ -2,9 +2,12 @@ package inbox
 
 import "context"
 
-// SaveHistoryPin writes the pin for a canonical conversation in the current history batch.
 func (s Store) SaveHistoryPin(ctx context.Context, q Execer, jid string, pin uint32) error {
-	_, err := q.ExecContext(ctx, `INSERT INTO ui_history_pins(account,jid,pin) VALUES(?,?,?) ON CONFLICT(account,jid) DO UPDATE SET pin=excluded.pin`, s.Account, jid, pin)
+	jid, err := Canonical(ctx, q, jid)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO ui_history_pins(account,jid,pin) VALUES(?,?,?) ON CONFLICT(account,jid) DO UPDATE SET pin=excluded.pin`, s.Account, jid, pin)
 	return err
 }
 
@@ -14,6 +17,10 @@ func (s Store) ApplyPin(ctx context.Context, jid string, pinned bool, stamp int6
 		return err
 	}
 	defer tx.Rollback()
+	jid, err = Canonical(ctx, tx, jid)
+	if err != nil {
+		return err
+	}
 	if pinned {
 		if err := s.Name(ctx, tx, jid, "", 0); err != nil {
 			return err
@@ -21,7 +28,7 @@ func (s Store) ApplyPin(ctx context.Context, jid string, pinned bool, stamp int6
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO ui_pin_overrides(account,jid,pinned,stamp) VALUES(?,?,?,?)
 ON CONFLICT(account,jid) DO UPDATE SET pinned=excluded.pinned,stamp=excluded.stamp
-WHERE excluded.stamp>=ui_pin_overrides.stamp`, s.Account, jid, pinned, stamp)
+WHERE excluded.stamp>ui_pin_overrides.stamp OR (excluded.stamp=ui_pin_overrides.stamp AND excluded.pinned<ui_pin_overrides.pinned)`, s.Account, jid, pinned, stamp)
 	if err != nil {
 		return err
 	}

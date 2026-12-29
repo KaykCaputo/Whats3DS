@@ -267,7 +267,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			case <-repairNow:
 				work, stop := context.WithTimeout(ctx, 10*time.Second)
 
-				err := s.Reconcile(work)
+				merged, err := s.ReconcileOne(work)
 
 				stop()
 				if err != nil && ctx.Err() == nil {
@@ -277,7 +277,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 					}
 				}
 				select {
-				case repairDone <- (err == nil):
+				case repairDone <- (err == nil && !merged):
 				default:
 				}
 			case manual := <-syncNow:
@@ -901,6 +901,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		case repaired := <-repairDone:
 			repairPending = false
 			reconciled = repaired
+			if !repaired {
+				reconcileAt = time.Now().Add(500 * time.Millisecond)
+			}
 			if selected != "" {
 				if canonical, err := inbox.Canonical(ctx, s.DB, selected); err == nil && selected != canonical {
 					drafts.move(selected, canonical)
@@ -1267,7 +1270,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			pinSyncPending, syncOnConnect = true, false
 		}
 		if idle && !pinSyncPending && !repairPending && !avatarPending && !mediaPending && now.After(reconcileAt) &&
-			(!reconciled || reconciledVersion != version) {
+			(!reconciled || reconciledVersion != version || now.Sub(reconcileAt) > time.Minute) {
 			select {
 			case repairNow <- struct{}{}:
 				repairPending = true

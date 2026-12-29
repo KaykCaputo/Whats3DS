@@ -269,9 +269,12 @@ LEFT JOIN ui_history_pins h ON h.account=c.account AND h.jid=c.jid
 LEFT JOIN ui_history_pins ha ON ha.account=c.account AND ha.jid=l.lid||'@lid'
 LEFT JOIN ui_pin_overrides o ON o.account=c.account AND o.jid=(
  SELECT pin.jid FROM ui_pin_overrides pin WHERE pin.account=c.account
- AND pin.jid IN (c.jid,l.lid||'@lid') ORDER BY pin.stamp DESC, pin.jid DESC LIMIT 1
+ AND pin.jid IN (c.jid,l.lid||'@lid') ORDER BY pin.stamp DESC, pin.pinned ASC, pin.jid DESC LIMIT 1
 )
-WHERE c.account=?1 AND (c.updated>0 OR is_pinned) AND (?2=0 OR (?3=1 AND c.unread>0) OR (?4=2 AND c.jid LIKE '%@g.us') OR ?2=3) AND (c.jid IN (SELECT jid FROM archived))=(?2=3) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN max(COALESCE(o.stamp,0),COALESCE(h.pin,0),COALESCE(ha.pin,0)) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT ?7 OFFSET ?5`
+WHERE c.account=?1 AND (c.jid NOT LIKE '%@lid' OR NOT EXISTS (
+ SELECT 1 FROM whatsmeow_lid_map lm JOIN ui_chats pn ON pn.account=c.account AND pn.jid=lm.pn||'@s.whatsapp.net'
+ WHERE lm.lid=substr(c.jid,1,instr(c.jid,'@')-1) AND lm.pn<>'' AND pn.updated>0))
+ AND (c.updated>0 OR is_pinned) AND (?2=0 OR (?3=1 AND c.unread>0) OR (?4=2 AND c.jid LIKE '%@g.us') OR ?2=3) AND (c.jid IN (SELECT jid FROM archived))=(?2=3) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN max(COALESCE(o.stamp,0),COALESCE(h.pin,0),COALESCE(ha.pin,0)) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT ?7 OFFSET ?5`
 	args := []any{s.Account, filter, filter, filter, offset, search, limit}
 	if search == "" {
 		query = chatCandidates + strings.Replace(query, "FROM ui_chats c",
