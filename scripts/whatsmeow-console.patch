@@ -1958,3 +1958,21 @@
 +++ b/client.go
 @@ -63,0 +64 @@
 +	ConsolePassiveResult func(bool)
+--- a/client.go
++++ b/client.go
+@@ -64,0 +65 @@
++	ConsoleResume <-chan struct{}
+@@ -680,2 +681,2 @@
+-		if cli.expectedDisconnect.WaitTimeoutCtx(ctx, autoReconnectDelay) == nil {
+-			cli.Log.Debugf("Cancelling automatic reconnect due to expected disconnect")
++		select {
++		case <-cli.expectedDisconnect.GetChan():
+@@ -683,2 +684,6 @@
+-		} else if ctx.Err() != nil {
+-			cli.Log.Debugf("Cancelling automatic reconnect due to context cancellation")
++		case <-ctx.Done():
++			return
++		case <-time.After(autoReconnectDelay):
++		case <-cli.ConsoleResume:
++		}
++		if ctx.Err() != nil || cli.expectedDisconnect.IsSet() {

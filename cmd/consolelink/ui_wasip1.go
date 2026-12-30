@@ -666,6 +666,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 	wasOnline, wasImporting, wasStale := false, false, false
 	var namesAt time.Time
 	namedSoon := make(map[string]bool)
+	lastPoll := time.Now()
+	var lastReset time.Time
 	for ctx.Err() == nil {
 		key := input()
 		if key&replyAction != 0 {
@@ -675,11 +677,26 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		} else if key == 512 {
 			replying, replyID = false, ""
 		}
-		closed := lidClosed() != 0
-		if consoleClosed.Swap(closed) && !closed {
-			lastInput, viewDirty = time.Now(), true
-		}
+		lid := lidClosed()
+		closed, resumed := lid&1 != 0, lid&2 != 0
+		reopened := consoleClosed.Swap(closed) && !closed
 		online := c.IsConnected() && c.IsLoggedIn()
+		poll := time.Now()
+		if reopened || resumed {
+			lastInput, viewDirty, nextRead = poll, true, time.Time{}
+			if !online && !c.IsConnected() {
+				select {
+				case feed.resume <- struct{}{}:
+				default:
+				}
+			} else if resumed && online && (missedHeartbeat.Load() || poll.Sub(lastPoll) > 30*time.Second) && poll.Sub(lastReset) > 30*time.Second {
+				lastReset = poll
+				c.ResetConnection()
+				online = false
+			}
+			fmt.Printf("Resume: apt=%t online=%t reset=%t\n", resumed, online, lastReset == poll)
+		}
+		lastPoll = poll
 		ack := key != 0 && key != 512
 		forceDraw = forceDraw || ack
 		if message, changed := attachments.tick(); changed {
@@ -801,7 +818,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			return nil
 		}
 		now := time.Now()
-		if online && haveView && updateFilename != "" && !feed.importing.Load() && now.Sub(lastInput) >= 5*time.Second && !checkingUpdate && update.Name == "" && !now.Before(nextUpdateCheck) {
+		if !closed && online && haveView && updateFilename != "" && !feed.importing.Load() && now.Sub(lastInput) >= 5*time.Second && !checkingUpdate && update.Name == "" && !now.Before(nextUpdateCheck) {
 			checkingUpdate = true
 			updateStatus = "Checking for updates..."
 			viewDirty = true
@@ -1263,7 +1280,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			oncePreview = nil
 			viewDirty = true
 		}
-		backgroundReady := online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
+		backgroundReady := !closed && online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
 		idle := backgroundReady && !importing
 		if !expirePending && haveView && !importing && !recovering && !pending && !composing &&
 			viewer.ctx == nil && attachments.mode == attachClosed && !attachments.playing &&
@@ -1293,7 +1310,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			default:
 			}
 		}
-		if online && haveView && !recovering && !now.Before(namesAt) {
+		if !closed && online && haveView && !recovering && !now.Before(namesAt) {
 			namesAt = now.Add(groupNamesInterval)
 			select {
 			case namesNow <- struct{}{}:
@@ -1301,7 +1318,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			}
 		}
 		manualHistory := key&0x100000 != 0
-		allowedHistory := haveView && online && viewer.ctx == nil && attachments.mode == attachClosed && !recovering && !composing && !pending &&
+		allowedHistory := !closed && haveView && online && viewer.ctx == nil && attachments.mode == attachClosed && !recovering && !composing && !pending &&
 			!oncePending && (manualHistory || !importing && !pinSyncPending && !mediaPending && now.Sub(lastInput) >= time.Second)
 		if allowedHistory || manualHistory || feed.waiting {
 			newStatus := feed.step(ctx, s, now, selected, allowedHistory, manualHistory, historyRequests, historySent)
@@ -1329,7 +1346,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		mediaRetryDue := !previewRetryAt.IsZero() && !now.Before(previewRetryAt) && online && viewer.ctx == nil && !recovering && !pending && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && !oncePending
 		avatarReadDue := !avatarReadAt.IsZero() && !now.Before(avatarReadAt) && viewer.ctx == nil
 		dbChanged := (readVersion != version || retryRead) && !now.Before(nextRead)
-		if (!composing || dbChanged && !importing) && (!retryRead || !now.Before(nextRead)) &&
+		if !closed && (!composing || dbChanged && !importing) && (!retryRead || !now.Before(nextRead)) &&
 			(!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue || mediaRetryDue || avatarReadDue) {
 			viewStarted := time.Now()
 			page, more, err := window.page(ctx, s.ChatPage, version, offset, filter, search, importing)
@@ -1752,7 +1769,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				maintenanceAt = now.Add(30 * time.Second)
 			}
 		}
-		if len(lastPhotos) == inbox.ViewPhotoSize && viewer.ctx == nil && oncePreview == nil &&
+		if !closed && len(lastPhotos) == inbox.ViewPhotoSize && viewer.ctx == nil && oncePreview == nil &&
 			(attachments.mode == attachClosed || attachments.mode == attachStickers) && !composing {
 			changed := false
 			if attachments.mode == attachStickers {

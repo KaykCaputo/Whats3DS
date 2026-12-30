@@ -186,6 +186,7 @@ static touchPosition pending_touch;
 static Thread ui_thread;
 static LightLock ui_lock;
 static LightEvent ui_start_event;
+static bool transport_resumed;
 static bool ui_stop, ui_snapshot, ui_paused, ui_resumed, ui_photos_changed;
 static bool ui_keyboard_pending;
 static uint32_t ui_keyboard_result;
@@ -440,7 +441,7 @@ static bool reserve_ui_worker(void) {
         return false;
     LightLock_Init(&ui_lock);
     LightEvent_Init(&ui_start_event, RESET_ONESHOT);
-    ui_stop=ui_snapshot=ui_exit_requested=ui_paused=ui_resumed=false;
+    transport_resumed=ui_stop=ui_snapshot=ui_exit_requested=ui_paused=ui_resumed=false;
     memset(ui_photos,0,sizeof ui_photos);
     ui_photos_changed=true;
     ui_keyboard_pending=false;
@@ -478,6 +479,7 @@ static void check_application_lifecycle(void) {
     if (graphics_active) lid_poll();
     if (graphics_active && ui_paused) {
         LightLock_Lock(&ui_lock);
+        transport_resumed = true;
         ui_paused = false;
         ui_resumed = true;
         LightLock_Unlock(&ui_lock);
@@ -792,7 +794,9 @@ U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
 }
 U32 i3_ctr9_lidclosed(wasmModuleInstance *i) {
     (void)i;
-    return lid_is_closed();
+    U32 state = lid_is_closed() | (transport_resumed ? 2u : 0u);
+    transport_resumed = false;
+    return state;
 }
 void i3_ctr6_notify(wasmModuleInstance *i, U32 ptr, U32 len, U32 chat) {
     lid_notify((const char *)link_buffer(i, ptr, len), len, chat);

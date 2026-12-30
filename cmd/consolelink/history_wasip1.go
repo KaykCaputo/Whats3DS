@@ -25,6 +25,7 @@ const historyPageSize = 24
 // One automatic request can be in flight. Unsolicited history is imported by
 // the protocol's single history worker before the next page is requested.
 type historyFeed struct {
+	resume          chan struct{}
 	importing       atomic.Bool
 	lastBatchMillis atomic.Int64
 	budget          chan struct{}
@@ -50,6 +51,8 @@ type historyFeed struct {
 func (h *historyFeed) attach(c *whatsmeow.Client) {
 	_, reserved := guestMemoryReservation()
 	h.lowMemory = reserved < 432
+	h.resume = make(chan struct{})
+	c.ConsoleResume = h.resume
 	h.finished = make(chan error, 1)
 	h.budget = make(chan struct{}, 1)
 	h.previewTurn = make(chan chan struct{})
