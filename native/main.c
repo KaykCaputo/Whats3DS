@@ -90,7 +90,7 @@ static C2D_TextBuf textbuf;
 static u32 background, surface, ink, muted, accent, tint;
 static u32 selected_row, receipt_color, divider, quote_fill, sent_time, danger;
 static u32 header, header_ink, header_action, tab_inactive, wallpaper, outgoing, action_fill;
-static bool light_theme;
+static bool light_theme, video_fill;
 static const char theme_path[] = "sdmc:/3ds/whats3ds/theme.txt";
 
 static bool load_light_theme(void) {
@@ -402,14 +402,17 @@ static void top_screen(void) {
         return;
     }
     if (live.active_group & 4) {
-        if (viewer_ready) {
+        if (viewer_ready && !(live.video_state && link_video_info().mode == VIDEO_AUDIO)) {
             C2D_Image image={&viewer_texture,&viewer_sub};
             float sx=400.0f/viewer_sub.width, sy=240.0f/viewer_sub.height;
-            float scale=sx<sy?sx:sy;
+            float scale=live.video_state && video_fill ? fmaxf(sx,sy) : fminf(sx,sy);
             C2D_DrawImageAt(image,(400-viewer_sub.width*scale)/2,
                            (240-viewer_sub.height*scale)/2,0,NULL,scale,scale);
         } else {
-            bounded_label(18,104,364,viewer_failed ? tr("Display memory unavailable") : tr(live.status),ink,.65f);
+            const char *message = live.status;
+            if (live.video_state && !*message)
+                message = link_video_info().mode == VIDEO_AUDIO ? "Audio only" : "Buffering...";
+            centered(10,104,380,tr(viewer_failed ? "Display memory unavailable" : message),ink,menu_size(.60f));
         }
         return;
     }
@@ -1002,26 +1005,121 @@ static void keyboard_screen(void) {
     keyboard_controls();
 }
 
+static void video_slider(int left, int y, int width, unsigned value, unsigned max) {
+    int filled = max ? (int)((uint64_t)value*width/max) : 0;
+    if (filled > width) filled = width;
+    rounded(left,y-2,width,5,2,muted);
+    if (filled >= 4) rounded(left,y-2,filled,5,2,accent);
+    C2D_DrawCircleSolid(left+filled,y,0,6,max ? accent : muted);
+}
+
+static void video_time(int x, unsigned ms) {
+    char time[16];
+    snprintf(time,sizeof time,"%02u:%02u",ms/60000,ms/1000%60);
+    label(x,52,time,ink,menu_size(.50f));
+}
+
+static void video_panel(void) {
+    VideoInfo v = link_video_info();
+    bool loading = live.video_state == VIDEO_LOADING;
+    bool retry = !loading && live.video_state > VIDEO_ENDED;
+    bool save = live.media_flags & CAN_SAVE_PHOTO;
+    char size[32] = "";
+    if (loading) snprintf(size,sizeof size,"%u KiB",link_video_bytes()/1024);
+    else if (v.width) snprintf(size,sizeof size,"%u x %u",v.width,v.height);
+    bounded_label(14,6,190,tr("Video viewer"),ink,menu_size(.57f));
+    centered(208,7,102,size,muted,menu_size(.46f));
+    video_slider(16,42,288,v.position,v.duration);
+    video_time(13,v.position);
+    video_time(252,v.duration);
+    if (retry) {
+        rounded(76,79,168,42,18,action_fill);
+        centered(76,89,168,tr("Retry"),0xffffffff,menu_size(.56f));
+    } else {
+        u32 color = loading ? muted : ink;
+        for (int d=-1; d<=1; d+=2) {
+            int x=160+d*78;
+            C2D_DrawTriangle(x-7*d,89,color,x+8*d,100,color,x-7*d,111,color,0);
+            box(x+9*d-1,89,3,22,color);
+        }
+        C2D_DrawCircleSolid(160,100,0,23,loading ? surface : action_fill);
+        if (live.video_state == VIDEO_PLAYING) {
+            rounded(152,90,6,20,2,0xffffffff);
+            rounded(163,90,6,20,2,0xffffffff);
+        } else {
+            u32 play = loading ? muted : 0xffffffff;
+            C2D_DrawTriangle(154,89,play,170,100,play,154,111,play,0);
+        }
+        if (!loading) {
+            C2D_DrawCircleSolid(26,100,0,9,muted);
+            C2D_DrawCircleSolid(26,100,0,7,background);
+            box(15,89,9,10,background);
+            C2D_DrawTriangle(16,92,muted,25,87,muted,25,97,muted,0);
+            centered(263,90,54,"5 s",muted,menu_size(.45f));
+        }
+    }
+    u32 speaker = v.sound && !v.muted && v.volume ? ink : muted;
+    box(13,145,8,9,speaker);
+    C2D_DrawTriangle(26,139,speaker,26,160,speaker,14,149,speaker,0);
+    label(29,139,v.muted || !v.volume || !v.sound ? "x" : ")",speaker,.55f);
+    video_slider(54,149,116,v.muted ? 0 : v.volume,100);
+    rounded(192,133,116,32,8,selected_row);
+    centered(192,139,116,tr(video_fill ? "Fit" : "Fill"),ink,menu_size(.51f));
+    const char *status = live.status;
+    if (!*status && !loading) {
+        if (live.video_state == VIDEO_ENDED) status = "Replay";
+        else if (v.buffering) status = "Buffering...";
+        else if (v.mode == VIDEO_AUDIO) status = "Audio only";
+        else if (v.mode == VIDEO_KEYS) status = "Keyframes only";
+        else if (live.video_state == VIDEO_PAUSED) status = "Play";
+    }
+    centered(7,170,306,tr(status),muted,menu_size(.46f));
+    rounded(10,194,146,38,8,save ? action_fill : surface);
+    rounded(164,194,146,38,8,selected_row);
+    centered(10,202,146,tr("Save to SD"),save ? 0xffffffff : muted,menu_size(.55f));
+    centered(164,202,146,tr("Close"),ink,menu_size(.55f));
+}
+
+static uint32_t video_input(uint32_t keys, int x, int y) {
+    bool touch = keys & KEY_TOUCH;
+    bool footer = touch && y>=194 && y<232;
+    if ((keys & (KEY_Y|KEY_B)) || (footer && x>=164)) return 0x80000;
+    if ((live.media_flags & CAN_SAVE_PHOTO) && ((keys & KEY_X) || (footer && x<156))) return 0x4000000;
+    if (live.video_state == VIDEO_LOADING) return 0;
+    bool row = touch && y>=75 && y<126;
+    bool retry = live.video_state > VIDEO_ENDED;
+    if ((keys & KEY_A) || (row && (retry ? x>=76 && x<244 : x>=126 && x<194))) return 0x20000000;
+    if (retry) return 0;
+    VideoInfo v = link_video_info();
+    bool volume = touch && y>=130 && y<169;
+    if ((keys & KEY_R) || (volume && x>=192)) {
+        video_fill = !video_fill;
+        top_dirty = true;
+    } else if ((keys & KEY_SELECT) || (volume && x<44)) {
+        link_video_volume(v.volume,!v.muted);
+    } else if (volume || (keys & (KEY_UP|KEY_DOWN))) {
+        int level = volume ? (x-54)*100/116 : (int)v.volume + (keys & KEY_UP ? 10 : -10);
+        link_video_volume(level>0 ? level : 0,false);
+    } else if (v.duration) {
+        unsigned ms;
+        if (touch && y>=28 && y<66) ms = x<=16 ? 0 : (unsigned)((uint64_t)(x-16)*v.duration/288);
+        else if ((keys & KEY_L) || (row && x<52)) ms = 0;
+        else if ((keys & KEY_LEFT) || (row && x<126)) ms = v.position>5000 ? v.position-5000 : 0;
+        else if ((keys & KEY_RIGHT) || (row && x>=194)) ms = v.position+5000;
+        else return 0;
+        link_video_seek(ms);
+        if (live.video_state == VIDEO_ENDED) return 0x20000000;
+    } else return 0;
+    return 2048;
+}
+
 static void lower_screen(void) {
     if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) { search_screen(); return; }
     if(live.attachment){attachment_screen();return;}
     if (live.active_group & 4) {
-        if (live.video_state) {
-            label(12,8,tr("Video viewer"),ink,.70f);
-            if (live.status[0]) bounded_label(12,48,296,tr(live.status),muted,.51f);
-            if (live.video_state == VIDEO_LOADING && !strcmp(live.status,"Downloading video...")) {
-                char amount[32];
-                snprintf(amount,sizeof amount,"%lu KiB",(unsigned long)(link_video_bytes()/1024));
-                centered(0,105,320,amount,ink,.65f);
-            } else if (live.video_state <= VIDEO_ENDED) {
-                const char *action = live.video_state == VIDEO_ENDED ? tr("Replay") :
-                    live.video_state == VIDEO_PAUSED ? tr("Play") : tr("Pause");
-                button(86,98,148,action,false);
-            }
-        } else {
-            label(12, 8, tr("Photo viewer"), ink, .70f);
-            if (viewer_ready && live.status[0]) bounded_label(12, 40, 296, tr(live.status), muted, .47f);
-        }
+        if (live.video_state) { video_panel(); return; }
+        label(12, 8, tr("Photo viewer"), ink, .70f);
+        if (viewer_ready && live.status[0]) bounded_label(12, 40, 296, tr(live.status), muted, .47f);
         rounded(10, 190, 104, 40, 10, tint);
         label(33, 200, tr("Close"), ink, .56f);
         if (live.media_flags & CAN_SAVE_PHOTO) {
@@ -1385,7 +1483,23 @@ bool link_ui_prepare(void) {
     return true;
 }
 
-void link_ui_start(void) {
+static bool chat_textures;
+
+static void release_chat_textures(void) {
+    emoji_close();
+    for (int i=0;i<VIEW_ROWS+1;i++) {
+        if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
+        avatar_ready[i]=false;
+    }
+    for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) {
+        if (media_ready[i]) C3D_TexDelete(&media_tex[i]);
+        media_ready[i]=false;
+    }
+    chat_textures=false;
+}
+
+static void load_chat_textures(void) {
+    chat_textures=true;
     memset(live_avatars,0,sizeof live_avatars);
     for (int i=0;i<VIEW_ROWS+1;i++) {
         avatar_ready[i]=C3D_TexInit(&avatar_tex[i],64,64,GPU_RGBA8);
@@ -1397,6 +1511,10 @@ void link_ui_start(void) {
         media_ready[i]=C3D_TexInit(&media_tex[i],64,64,GPU_RGBA8);
         if(media_ready[i]) C3D_TexSetFilter(&media_tex[i],GPU_LINEAR,GPU_LINEAR);
     }
+}
+
+void link_ui_start(void) {
+    load_chat_textures();
     gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
     gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
     gfxSetDoubleBuffering(GFX_TOP, true);
@@ -1405,11 +1523,9 @@ void link_ui_start(void) {
 void link_ui_close(void) {
     if (!ui_open) return;
     C3D_FrameSync();
-    emoji_close();
+    release_chat_textures();
     if (viewer_ready) { C3D_TexDelete(&viewer_texture); viewer_ready=false; }
     free(viewer_pixels); viewer_pixels=NULL; viewer_update=viewer_failed=false;
-    for (int i=0;i<VIEW_ROWS+1;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
-    for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) if(media_ready[i]) C3D_TexDelete(&media_tex[i]);
     C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
@@ -1444,11 +1560,9 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
     }
     if (live.attachment) return attachment_input(keys,x,y);
     if (live.active_group & 4) {
+        if (live.video_state) return video_input(keys,x,y);
         bool close_touch=(keys & KEY_TOUCH) && x>=10 && x<114 && y>=190 && y<230;
-        if (live.video_state && live.video_state <= VIDEO_ENDED &&
-            ((keys & KEY_A) || ((keys & KEY_TOUCH) && x>=86 && x<234 && y>=98 && y<142)))
-            return 0x20000000;
-        if ((live.media_flags & CAN_SAVE_PHOTO) && ((!live.video_state && (keys & KEY_A)) ||
+        if ((live.media_flags & CAN_SAVE_PHOTO) && ((keys & KEY_A) ||
             ((keys & KEY_TOUCH) && x>=174 && y>=190 && y<234))) return 0x4000000;
         return close_touch || (keys & (KEY_Y | KEY_B)) ? 0x80000 : 0;
     }
@@ -1639,6 +1753,8 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
         live.count!=view->count || live.selected!=view->selected || live.filter!=view->filter ||
         live.messages!=view->messages || live.media_flags!=view->media_flags)
         bottom_dirty=true;
+    if (view->video_state && !viewer_ready) top_dirty=true;
+    if (!view->video_state) video_fill = false;
     memcpy(&live,view,sizeof live);
     if (live.count>VIEW_ROWS || live.messages>VIEW_MESSAGES || live.filter>=FILTER_COUNT ||
         (live.selected!=255 && live.selected>=live.count)) return;
@@ -1792,9 +1908,14 @@ static void upload_viewer(void) {
 uint32_t link_ui_visible_media(void) { return visible_media; }
 bool link_ui_redraw(void) {
     if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) return false;
-    emoji_begin_frame();
-    link_ui_upload();
+    if (live.video_state && chat_textures) release_chat_textures();
     upload_viewer();
+    if (!live.video_state && !chat_textures) {
+        load_chat_textures();
+        photos_pending=true;
+    }
+    emoji_begin_frame();
+    if (chat_textures) link_ui_upload();
     if (top_dirty) {
         C2D_TargetClear(live_top,background); C2D_SceneBegin(live_top); top_screen();
     }

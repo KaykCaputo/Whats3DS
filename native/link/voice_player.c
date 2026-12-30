@@ -194,7 +194,10 @@ void voice_player_stop(void) {
     silence();
     atomic_store(&player.stop, true);
     if (player.worker) {
-        threadJoin(player.worker, UINT64_MAX);
+        if (threadJoin(player.worker, 2000000000LL) != 0) {
+            link_diagnostic("Voice message: decoder stop pending\n");
+            return;
+        }
         threadFree(player.worker);
     }
     if (player.sound) csndExit();
@@ -206,7 +209,7 @@ void voice_player_stop(void) {
 
 bool voice_player_start(const uint8_t *data, size_t size) {
     voice_player_stop();
-    if (size < 47 || memcmp(data, "OggS", 4)) return false;
+    if (player.ring || size < 47 || memcmp(data, "OggS", 4)) return false;
     const size_t offset = 27u + data[26];
     if (offset + 19 > size) return false;
     const uint8_t *head = data + offset;
@@ -238,7 +241,7 @@ bool voice_player_start(const uint8_t *data, size_t size) {
 }
 
 unsigned voice_player_tick(void) {
-    if (!player.ring) return 0;
+    if (!player.ring || atomic_load(&player.stop)) return 0;
     const bool finished = atomic_load(&player.finished);
     const unsigned decoded = atomic_load(&player.decoded);
     const unsigned position = position_now();

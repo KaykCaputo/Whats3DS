@@ -304,7 +304,7 @@ func TestVideoDownload(t *testing.T) {
 	hash, encHash := sha256.Sum256(original), sha256.Sum256(encrypted)
 	for _, name := range []string{"valid", "corrupt", "too large", "view once", "wrong length"} {
 		t.Run(name, func(t *testing.T) {
-			v := &waE2E.VideoMessage{URL: new("https://media.example.whatsapp.net/video.enc"), FileLength: new(uint64(len(original))), MediaKey: mediaKey, FileSHA256: hash[:], FileEncSHA256: encHash[:]}
+			v := &waE2E.VideoMessage{Width: new(uint32(1280)), Height: new(uint32(720)), URL: new("https://media.example.whatsapp.net/video.enc"), FileLength: new(uint64(len(original))), MediaKey: mediaKey, FileSHA256: hash[:], FileEncSHA256: encHash[:]}
 			body := bytes.Clone(encrypted)
 			switch name {
 			case "too large":
@@ -349,19 +349,5 @@ func TestVideoDownload(t *testing.T) {
 				t.Fatal("incorrect video content")
 			}
 		})
-	}
-}
-
-func TestVideoPlaybackLimits(t *testing.T) {
-	for _, tc := range []struct {
-		width, height uint32
-		old, newer    bool
-	}{
-		{432, 256, false, false}, {256, 432, false, false}, {0, 1080, false, false}, {640, 360, true, false}, {496, 864, true, false}, {865, 400, true, true}, {500, 500, true, true},
-	} {
-		raw, err := proto.Marshal(&waE2E.VideoMessage{Width: &tc.width, Height: &tc.height})
-		if err != nil || VideoExceedsScreen(raw, false) != tc.old || VideoExceedsScreen(raw, true) != tc.newer {
-			t.Fatalf("unexpected playback eligibility at %dx%d", tc.width, tc.height)
-		}
 	}
 }

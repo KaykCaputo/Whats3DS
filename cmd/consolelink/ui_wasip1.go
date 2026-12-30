@@ -328,12 +328,6 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				result.err = feed.withBudget(request.ctx, 90*time.Second, func(work context.Context) error {
 					if request.video {
 						if request.save {
-							if request.download {
-								if err := downloadVideo(work, c, s, request.key); err != nil {
-									return err
-								}
-								defer videoFile(mediaDiscard)
-							}
 							result.saveStatus = saveVideo(work)
 							return nil
 						}
@@ -1051,7 +1045,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		}
 		if key == 0x4000000 && viewer.ctx != nil && viewer.canSave() {
 			select {
-			case viewerJobs <- viewerRequest{ctx: viewer.ctx, key: viewer.target, video: viewer.video, save: true, download: viewer.exportOnly}:
+			case viewerJobs <- viewerRequest{ctx: viewer.ctx, key: viewer.target, video: viewer.video, save: true}:
 				viewer.saving = true
 				viewer.status = "Saving original to SD..."
 				viewDirty = true
@@ -1079,10 +1073,6 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				if videoTarget {
 					attachments.stopPlayer()
 					viewer.video, viewer.state, viewer.status = true, videoLoading, "Downloading video..."
-					if model := videoFile(videoModel); model <= 1 && whatsapp.VideoExceedsScreen(media.Descriptor, model == 1) {
-						viewer.exportOnly, viewer.finished = true, true
-						viewer.state, viewer.status = videoResolution, "Video resolution too high"
-					}
 				}
 				if cancelMedia != nil {
 					cancelMedia()

@@ -90,10 +90,6 @@ U32 i3_ctr9_mediafile(wasmModuleInstance *i, U32 op, U32 ptr, U32 size, U32 posi
             return video_ready ? 0 : UINT32_MAX;
         case 6: return copy_video();
         case 7: cancel_copy(); return 0;
-        case 11: {
-            bool enhanced = false;
-            return R_SUCCEEDED(APT_CheckNew3DS(&enhanced)) ? enhanced : UINT32_MAX;
-        }
         case 8: case 9: case 10:
             return video_ready ? link_video_control(op-8) : VIDEO_STOPPED;
         default: if (op > 3) return UINT32_MAX;

@@ -302,6 +302,13 @@ func TestStressMockedHardware(t *testing.T) {
 		if viewer.canSave() || viewer.verified {
 			t.Fatal("unverified video could be exported")
 		}
+		if !viewer.playback(true) || viewer.queued || viewer.finished || viewer.state != videoLoading || viewer.canSave() {
+			t.Fatal("failed video could not be downloaded again")
+		}
+		viewer.receive(viewerResult{ctx: viewer.ctx})
+		if !viewer.canSave() || viewer.state != videoPlaying {
+			t.Fatal("retry did not start verified video")
+		}
 		viewer.close()
 	}
 }

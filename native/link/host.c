@@ -246,6 +246,8 @@ static void ui_worker(void *unused) {
     int touch_x=0,touch_y=0,drag_y=0;
     bool moved=false;
     unsigned video_kib = 0;
+    u64 refresh_at=0, slide_at=0;
+    int slider=0, slide_x=0;
     u64 repeat_at=0, awaiting_at=0, last_loop=osGetTime();
     while (true) {
         bool stop, available;
@@ -313,6 +315,19 @@ static void ui_worker(void *unused) {
         if (keys & KEY_START) {
             LightLock_Lock(&ui_lock); ui_exit_requested=true; LightLock_Unlock(&ui_lock);
             keys &= ~KEY_START;
+        }
+        if (!have_view || !view.video_state || !(held & KEY_TOUCH)) slider=0;
+        else if (keys & KEY_TOUCH) {
+            slider = touch.py>=28 && touch.py<66 ? 42 :
+                touch.py>=130 && touch.py<169 && touch.px>=44 && touch.px<192 ? 149 : 0;
+            slide_x=touch.px;
+            slide_at=now+100;
+        } else if (slider && now>=slide_at && abs((int)touch.px-slide_x)>=3) {
+            keys |= KEY_TOUCH;
+            touch.py=slider;
+            if (slider==149) touch.px=touch.px<54 ? 54 : touch.px>170 ? 170 : touch.px;
+            slide_x=touch.px;
+            slide_at=now+100;
         }
         if ((keys & KEY_TOUCH) && link_ui_scrollable(touch.py)) {
             drag=true; moved=false; touch_x=touch.px; touch_y=drag_y=drag_start=touch.py;
@@ -412,6 +427,11 @@ static void ui_worker(void *unused) {
             link_ui_set_camera_frame(ui_camera_frame, ui_camera_width, ui_camera_height);
             ui_camera_pending = false;
             dirty = true;
+        }
+        if (have_view && view.video_state && view.video_state<=VIDEO_PAUSED && now>=refresh_at) {
+            refresh_at=now+160;
+            link_ui_invalidate();
+            dirty=true;
         }
         if (have_view && view.video_state == VIDEO_LOADING && video_kib != link_video_bytes()/1024) {
             video_kib = link_video_bytes()/1024;

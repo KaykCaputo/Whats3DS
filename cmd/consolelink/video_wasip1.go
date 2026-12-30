@@ -60,7 +60,6 @@ const (
 	videoPoll   = 8
 	videoStart  = 9
 	videoToggle = 10
-	videoModel  = 11
 	videoAction = 0x20000000
 )
 
@@ -77,20 +76,25 @@ const (
 )
 
 func (v *photoViewer) canSave() bool {
-	return v.finished && !v.saving && (!v.video || v.verified || v.exportOnly)
+	return v.finished && !v.saving && (!v.video || v.verified)
 }
 
 func (v *photoViewer) playback(toggle bool) bool {
+	if v.video && toggle && v.finished && !v.verified && !v.saving && v.ctx.Err() == nil {
+		v.finished, v.queued = false, false
+		v.state, v.status = videoLoading, "Downloading video..."
+		return true
+	}
 	if !v.video || !v.verified {
 		return false
 	}
 	op := uint32(videoPoll)
 	if toggle {
 		switch v.state {
-		case videoEnded, videoLoading:
-			op = videoStart
 		case videoPlaying, videoPaused:
 			op = videoToggle
+		default:
+			op = videoStart
 		}
 	}
 	state := uint8(videoFile(op))
@@ -103,8 +107,10 @@ func (v *photoViewer) playback(toggle bool) bool {
 	v.state = state
 	if !v.saving {
 		switch state {
+		case videoPlaying, videoPaused, videoEnded:
+			v.status = ""
 		case videoResolution:
-			v.status = "Video resolution too high"
+			v.status = "Video exceeds decoder limits"
 		case videoCodec:
 			v.status = "Unsupported video format"
 		case videoMemory:

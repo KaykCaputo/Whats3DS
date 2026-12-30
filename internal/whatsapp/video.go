@@ -19,18 +19,6 @@ const VideoMax = 8 << 20
 var ErrVideoTooLarge = errors.New("video exceeds download limit")
 var ErrInvalidVideo = errors.New("invalid video")
 
-func VideoExceedsScreen(raw []byte, enhanced bool) bool {
-	var v waE2E.VideoMessage
-	if proto.Unmarshal(raw, &v) != nil || v.GetWidth() == 0 || v.GetHeight() == 0 || v.GetFileLength() > VideoMax || v.GetViewOnce() {
-		return false
-	}
-	longer, shorter := uint32(432), uint32(256)
-	if enhanced {
-		longer, shorter = 864, 496
-	}
-	return max(v.GetWidth(), v.GetHeight()) > longer || min(v.GetWidth(), v.GetHeight()) > shorter
-}
-
 func DownloadVideoToFile(ctx context.Context, c *whatsmeow.Client, s inbox.Store, key inbox.MediaKey, file whatsmeow.File) (result error) {
 	start, stage, renewed := time.Now(), "metadata", false
 	defer func() {

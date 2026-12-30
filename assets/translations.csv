@@ -239,7 +239,7 @@ Could not save notifications,Could not save notifications,Erro ao salvar as noti
 You have a new message. Open Whats3DS to read it.,You have a new message. Open Whats3DS to read it.,Você tem uma mensagem nova. Abra o Whats3DS para ler.,Tienes un mensaje nuevo. Abre Whats3DS para leerlo.
 Unnamed group,Unnamed group,Grupo sem nome,Grupo sin nombre
 Unknown contact,Unknown contact,Contato desconhecido,Contacto desconocido
-Video resolution too high,Video resolution too high,Resolução alta demais,Resolución demasiado alta
+Video exceeds decoder limits,Video exceeds decoder limits,Vídeo excede o limite do decoder,El video excede el límite del decodificador
 Unsupported video format,Unsupported video format,Formato de vídeo incompatível,Formato de video no compatible
 Not enough memory for video,Not enough memory for video,Sem memória para o vídeo,Falta memoria para el video
 Font size,Font size,Fonte,Tamaño de letra
@@ -247,3 +247,8 @@ Default,Default,Padrão,Normal
 Large,Large,Grande,Grande
 Extra large,Extra large,Extra grande,Extragrande
 Could not save font size,Could not save font size,Erro ao salvar a fonte,Error al guardar el tamaño
+Fit,Fit,Ajustar,Ajustar
+Fill,Fill,Preencher,Rellenar
+Buffering...,Buffering...,Carregando...,Cargando...
+Audio only,Audio only,Apenas áudio,Solo audio
+Keyframes only,Keyframes only,Apenas quadros-chave,Solo fotogramas clave
