@@ -10,6 +10,13 @@ Thanks to [devkitPro](https://github.com/devkitPro) and [Whatsmeow](https://gith
 
 > Contact names and profile photos have been blurred and pixelated for privacy.
 
+## What changed in 0.3.0
+
+- Press **Right** to reply to a message. Choose a larger font in Settings.
+- Press **Y** on a video to download and verify the MP4. Use the touch screen to seek, adjust the volume or save a copy. Demanding videos may play as a sequence of keyframes or as audio only.
+- Browse saved chats while Whats3DS reconnects. After you link the same account again, Whats3DS looks for up to 30 days of local history.
+- Choose when to request HOME Menu notifications and a green LED flash. Lid-closed delivery keeps the console awake. Delivery pauses when the system suspends Whats3DS.
+
 ## Install
 
 ### Universal-Updater
@@ -59,9 +66,11 @@ Open **⋮ → Settings → Font size** and choose **Default**, **Large**, or **
 
 ### Notifications
 
-Under **⋮ → Settings → Notifications**, choose **With the lid closed**. Leave Whats3DS open and close the lid. When a message arrives, the LED blinks green and the HOME Menu shows the chat name. Muted and archived chats stay quiet. Messages stay unread while the lid is closed.
+Open **⋮ → Settings → Notifications**. The default is **Off**. Choose **While open** for alerts while using the app or **With the lid closed** to keep Whats3DS running with both screens dark. This uses more battery. Whats3DS allows sleep again when the battery runs low and the console isn't charging.
 
-Notifications are off by default. Keeping Wi-Fi on uses more battery than sleep mode. If the battery runs low and the charger is unplugged, the console can sleep. Notifications stop when you close Whats3DS or start another game.
+You can switch HOME Menu notifications and the green LED on or off separately. The notification shows the chat name and unread count. **Show message text** is off by default. If you turn it on, a short preview may stay visible in the system notification list. Whats3DS groups messages from each chat, skips muted and archived chats and leaves messages unread when you return from sleep.
+
+The app needs to be running to receive messages. Delivery pauses during HOME suspension and system sleep. On return, Whats3DS checks the connection and wakes any pending reconnect. Closing the app stops delivery. System notification and LED behavior still needs confirmation on physical consoles.
 
 ### Keyboard
 
@@ -90,7 +99,10 @@ Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
 | Whats3DS keyboard | **B** | Close the keyboard and keep your draft, or cancel a search. |
 | Chat | **R** | Play or pause a visible voice message or a sticker with sound. |
 | Chat | **Y** | Open a visible photo or video. Press **Y** or **B** to close it. |
-| Video viewer | **A** | Pause, resume or replay. Tap **Save to SD** to keep the original. |
+| Video viewer | **A** | Pause, resume, replay or retry. |
+| Video viewer | **Left / Right**, **L** | Skip five seconds back or forward. **L** restarts the video. |
+| Video viewer | **Up / Down**, **SELECT** | Adjust volume or toggle mute. |
+| Video viewer | **R**, **X** | Switch between fit and fill, or save the original to SD. |
 | Photo viewer | **A** | Save the original to your SD card when **Save to SD** is available. |
 | Camera | **A** | Take a photo. Press **A** again to send it. |
 | Voice message | **A** | Stop recording. Press **Y** to listen back or **A** again to send it. |
@@ -118,7 +130,9 @@ Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves t
 
 Video messages show a play icon and a thumbnail when available. Press **Y** to download the video and start playback. **B** or **Y** cancels the download or closes the viewer and deletes the temporary video. **Save to SD** keeps a separate copy in `/3ds/whats3ds/videos`. The chat thumbnail stays in your history.
 
-Videos are limited to 8 MiB. Playback supports H.264 MP4 with mono or stereo AAC audio. Try 256×144 on an original 3DS. Higher resolutions can drop frames or exceed available memory. If playback is unavailable, you can still save a verified MP4. The viewer excludes view-once and disappearing videos.
+The viewer downloads up to 8 MiB to a temporary file on the SD card. It supports H.264 MP4 with optional mono or stereo AAC. Tap or drag the timeline to seek. Tap the speaker to mute, drag the volume slider, or tap **Fill** to crop the image to the top screen.
+
+Whats3DS checks the video stream and available memory. The decoder still needs full-size reference frames even though the top screen is 400×240. If playback falls behind or memory runs low, the viewer can skip frames, show only keyframes or continue with audio only. In keyframe mode the picture may stay still for several seconds. If playback fails, you can retry or save a verified file. View-once and disappearing videos are excluded.
 
 ## Updates
 
@@ -144,7 +158,7 @@ Everything runs on the 3DS itself. Whats3DS uses Whatsmeow to connect directly t
 
 Whats3DS keeps the latest 300 cached thumbnails per account and rebuilds older ones when you scroll back. Video previews without an embedded copy are kept. Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
 
-The inbox, audio and notification improvements were adapted from [Pollinor1’s Whats3DS fork](https://github.com/Pollinor1/Whats3DS).
+The inbox, audio and notification improvements were adapted from [Pollinor1’s Whats3DS fork](https://github.com/Pollinor1/Whats3DS), including its [lid and group name changes](https://github.com/Pollinor1/Whats3DS/commit/f5f8ac15212e7df93f7194f8d39a5d30cec6a51d) under MPL 2.0.
 
 ## Troubleshooting
 

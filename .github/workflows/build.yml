@@ -60,6 +60,11 @@ jobs:
         run: |
           previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude "$GITHUB_REF_NAME" --exclude '*-*' HEAD 2>/dev/null || true)
           {
+            awk -v heading="## What changed in ${GITHUB_REF_NAME#v}" '
+              $0 == heading { notes=1; next }
+              /^## / { notes=0 }
+              notes { print }
+            ' README.md
             printf '## Changes\n\n'
             if [[ -n "$previous" ]]; then
               git log --reverse --format='- %s (%h)' "$previous..HEAD"
