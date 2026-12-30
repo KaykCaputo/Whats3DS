@@ -546,9 +546,6 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 	updateStatus := initialUpdate.status()
 	var checkingUpdate, downloadingUpdate bool
 	nextUpdateCheck := time.Now().Add(updateCheckInterval)
-	if initialUpdate.pending {
-		nextUpdateCheck = time.Now().Add(3 * time.Minute)
-	}
 	updateResults := make(chan updateCheck, 1)
 	updateDone := make(chan error, 1)
 	if updateFilename == "" {

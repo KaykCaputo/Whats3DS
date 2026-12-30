@@ -67,15 +67,12 @@ type updateAsset struct {
 }
 
 type updateCheck struct {
-	asset   updateAsset
-	err     error
-	pending bool
+	asset updateAsset
+	err   error
 }
 
 func (check updateCheck) status() string {
 	switch {
-	case check.pending:
-		return "Checking for updates..."
 	case check.err != nil:
 		return "Could not check for updates"
 	case check.asset.Name != "":

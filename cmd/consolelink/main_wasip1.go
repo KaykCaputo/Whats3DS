@@ -278,6 +278,25 @@ func run() (result error) {
 	photoTransport.IdleConnTimeout = 8 * time.Second
 	defer photoTransport.CloseIdleConnections()
 	photoClient := &http.Client{Transport: whatsapp.MediaBudgetTransport{Base: photoTransport}, CheckRedirect: checkRedirect}
+	updateFilename := updatePackageName()
+	update, installing := startupUpdate(ctx, httpClient, updateFilename)
+	transport.CloseIdleConnections()
+	if installing {
+		return nil
+	}
+	if updateFilename != "" {
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			state := resetNetwork()
+			if state > 0 {
+				break
+			}
+			if state < 0 || time.Now().After(deadline) {
+				return errors.New("could not restart Wi-Fi after checking for updates")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	sessionStatus("Opening local session database...")
 	db, err := sql.Open("ctr-sqlite", "")
 	if err != nil {
@@ -293,27 +312,6 @@ func run() (result error) {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return fmt.Errorf("load saved device: %w", err)
-	}
-	updateFilename := updatePackageName()
-	update := updateCheck{pending: true}
-	if device.ID == nil && updateFilename != "" {
-		var installing bool
-		update, installing = startupUpdate(ctx, httpClient, updateFilename)
-		transport.CloseIdleConnections()
-		if installing {
-			return nil
-		}
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			state := resetNetwork()
-			if state > 0 {
-				break
-			}
-			if state < 0 || time.Now().After(deadline) {
-				return errors.New("could not restart Wi-Fi after checking for updates")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
 	}
 	var version [3]uint32
 	for i, part := range versionParts(appVersion) {

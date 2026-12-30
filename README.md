@@ -136,9 +136,9 @@ Whats3DS checks the video stream and available memory. The decoder still needs f
 
 ## Updates
 
-Whats3DS checks GitHub for updates before linking your phone. Once linked, it opens your chats first and checks a few minutes later.
+Whats3DS checks GitHub for updates every time you open the app, even if your phone is already linked.
 
-If a new release is available before linking, choose **Update** to download and install it or **Skip** to keep going. Later on, update from Settings or through Universal-Updater.
+If a new release is available, choose **Update** to download and install it or **Skip** to keep going. Later on, update from Settings or through Universal-Updater.
 
 Reopen Whats3DS after installing. If the console can't install the CIA from the app, use FBI to install `/3ds/whats3ds/update.cia`.
 
