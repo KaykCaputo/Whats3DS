@@ -1579,8 +1579,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 								animationCandidate = mediaKey
 							}
 							if version != readVersion || !lastSlots.reuse(mediaKey, lastPhotos, photos, int(slot)) {
-								preview, _ := s.CachedPreview(ctx, mediaKey)
-								inbox.PutViewMedia(photos, int(slot), preview)
+								_ = loadViewPreview(ctx, s, mediaKey, photos, int(slot))
 							}
 							if photos[inbox.ViewAvatarSize+int(slot)*inbox.MediaStride] != 0 {
 								slots[slot] = mediaKey

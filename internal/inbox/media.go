@@ -89,10 +89,12 @@ func (s Store) RetryMedia(ctx context.Context, jid string) error {
 	return err
 }
 
+const CachedPreviewQuery = `SELECT preview FROM ui_media WHERE account=? AND jid=? AND id=?
+AND length(preview) IN (?,?)`
+
 func (s Store) CachedPreview(ctx context.Context, key MediaKey) ([]byte, error) {
 	var preview []byte
-	err := s.DB.QueryRowContext(ctx, `SELECT preview FROM ui_media WHERE account=? AND jid=? AND id=?
-AND length(preview) IN (?,?)`, s.Account, key.JID, key.ID, PreviewBytes, AvatarStride-1).Scan(&preview)
+	err := s.DB.QueryRowContext(ctx, CachedPreviewQuery, s.Account, key.JID, key.ID, PreviewBytes, AvatarStride-1).Scan(&preview)
 	return preview, err
 }
 

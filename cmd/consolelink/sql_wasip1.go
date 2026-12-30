@@ -252,3 +252,52 @@ func (r *cursor) Next(dest []driver.Value) error {
 	return nil
 }
 func init() { sql.Register("ctr-sqlite", ctrDriver{}) }
+
+// Copy the bounded SQLite blob straight into the inactive view, without a
+// temporary driver buffer and a second database/sql copy.
+func loadViewPreview(ctx context.Context, s inbox.Store, key inbox.MediaKey, view []byte, slot int) error {
+	if len(view) != inbox.ViewPhotoSize || slot < 0 || slot >= inbox.ViewMediaSlots {
+		return errors.New("invalid preview slot")
+	}
+	at := inbox.ViewAvatarSize + slot*inbox.MediaStride
+	view[at] = 0
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return conn.Raw(func(raw any) error {
+		c, ok := raw.(connection)
+		if !ok {
+			return errors.New("expected console SQLite driver")
+		}
+		rows, err := c.QueryContext(ctx, inbox.CachedPreviewQuery, []driver.NamedValue{
+			{Ordinal: 1, Value: s.Account},
+			{Ordinal: 2, Value: key.JID},
+			{Ordinal: 3, Value: key.ID},
+			{Ordinal: 4, Value: int64(inbox.PreviewBytes)},
+			{Ordinal: 5, Value: int64(inbox.AvatarStride - 1)},
+		})
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		stmt := rows.(*cursor).s
+		if rc := step(stmt); rc != 100 {
+			if rc == 101 {
+				return sql.ErrNoRows
+			}
+			return sqlError(rc)
+		}
+		n := colbytes(stmt, 0, 4, nil, 0)
+		if n != inbox.PreviewBytes && n != inbox.AvatarStride-1 {
+			return errors.New("unexpected preview size")
+		}
+		pixels := view[at+1 : at+1+int(n)]
+		if colbytes(stmt, 0, 4, unsafe.SliceData(pixels), uint32(n)) != n {
+			return errors.New("preview read failed")
+		}
+		inbox.PutViewMedia(view, slot, pixels)
+		return nil
+	})
+}
