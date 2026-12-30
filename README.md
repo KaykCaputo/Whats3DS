@@ -53,6 +53,10 @@ To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-
 
 Tap **⋮ → Settings → Theme** to switch between **Dark** and **Light**. Whats3DS starts in dark mode and saves your choice on the SD card.
 
+### Font size
+
+Open **⋮ → Settings → Font size** and choose **Default**, **Large**, or **Extra large**. You can also use **Up/Down** to select a setting and **Left/Right** to change it. Both screens update immediately. Whats3DS saves the size on the SD card.
+
 ### Notifications
 
 Under **⋮ → Settings → Notifications**, choose **With the lid closed**. Leave Whats3DS open and close the lid. When a message arrives, the LED blinks green and the HOME Menu shows the chat name. Muted and archived chats stay quiet. Messages stay unread while the lid is closed.

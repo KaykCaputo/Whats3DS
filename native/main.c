@@ -13,6 +13,7 @@
 #include "link/texture.h"
 #include "link/emoji.h"
 #include "link/keyboard.h"
+#include "link/font_size.h"
 
 enum {
     ACTIVE_CHAT = VIEW_ROWS,
@@ -63,7 +64,10 @@ static char reply_preview[VIEW_BODY_BYTES + VIEW_SENDER + 128];
 static const char *settings_error;
 static bool system_keyboard;
 static bool settings_open, confirm_unlink, unlinking;
-enum { SETTING_COUNT = 4, SETTING_Y = 34, SETTING_STEP = 29, SETTING_HEIGHT = 26, UNLINK_Y = 169, UNLINK_HEIGHT = 27 };
+static int font_level, setting_focus;
+static size_t page_offset;
+static bool reflow;
+enum { SETTING_COUNT = 5, SETTING_Y = 31, SETTING_STEP = 24, SETTING_HEIGHT = 22, UNLINK_Y = 169, UNLINK_HEIGHT = 27 };
 static char search_query[LIMIT+1], search_input[LIMIT+1];
 static char composed[LIMIT+1];
 static C3D_RenderTarget *live_top, *live_bottom;
@@ -379,8 +383,9 @@ static void draw_tick(float x, float y, u32 color) {
     C2D_DrawLine(x + 3, y + 7, color, x + 9, y, color, 1.4f, 0);
 }
 
-static const float TEXT_WIDTH = 290 / 1.1f;
-enum { LINE_H = 16 };
+static float menu_size(float size) {
+    return size + font_level * .04f;
+}
 
 static void top_screen(void) {
     visible_media=0;
@@ -431,8 +436,13 @@ static void top_screen(void) {
     box(0, 0, 400, 34, header);
     avatar(ACTIVE_CHAT, 19, 17);
     char title[121]; snprintf(title,sizeof title,"%s",chat_name(live.active_name));
-    ellipsize(title,sizeof title,345/1.3f);
-    label(41, 4, title, header_ink, .65f);
+    const float title_size = menu_size(.65f);
+    const float body_size = .55f + font_level * .07f;
+    const float text_width = 290 / (body_size * 2);
+    const float sender_size = menu_size(.48f), quote_size = menu_size(.46f);
+    const int line_height = font_level ? 17 + font_level * 2 : 16;
+    ellipsize(title,sizeof title,345/(2*title_size));
+    label(41, 4, title, header_ink, title_size);
     text_more = false;
     int bottom = 217;
     for (int i = chat->count - 1; i >= 0; --i) {
@@ -451,72 +461,78 @@ static void top_screen(void) {
         bool has_preview = slot >= 0 && slot < VIEW_MEDIA_SLOTS && media_ready[slot] &&
                            live_media[slot*VIEW_MEDIA_STRIDE];
         if (has_media && !sticker && !strncmp(m->text, video ? "[Video]" : "[Image]", 7)) {
-            start = m->text + 7;
+            body = m->text;
+            start = body + 7;
             while (*start == ' ') ++start;
         } else if (has_media && sticker) {
-            start = "";
+            start = body = "";
         } else if (voice_message) {
-            start = "";
+            start = body = "";
         }
         const bool show_sender = (live.active_group & 1) && !m->mine && m->sender[0];
         const LinkViewMessage *reply = &live.history[i];
         const bool quoted = reply->quote_text[0] && !m->media_kind;
-        const int quote_height = quoted ? 35 : 0;
+        const int quote_height = quoted ? 35 + font_level * 4 : 0;
+        const int sender_height = show_sender ? 15 + font_level * 2 : 0;
         const int media_side = sticker ? 54 : 68;
-        const int max_lines = voice_message ? 0 : has_media ? 3 :
-            (show_sender ? 8 : 9) - (quoted ? 2 : 0);
-        if (anchor && text_page == UINT32_MAX) {
+        const int max_lines = font_lines(line_height, sender_height, quote_height, has_media ? media_side + 6 : 0);
+        if (anchor && (text_page == UINT32_MAX || reflow)) {
             unsigned total = 0;
-            for (const char *rest = start; *rest; ++total)
-                rest = wrap_line(lines[0], rest, TEXT_WIDTH);
+            const char *rest = start;
+            while (*rest && (text_page == UINT32_MAX || (size_t)(rest - body) <= page_offset)) {
+                rest = wrap_line(lines[0], rest, text_width);
+                ++total;
+            }
             text_page = total ? (total - 1) / max_lines : 0;
+            reflow = false;
         }
         if (anchor) {
             for (unsigned line = 0; *start && line < text_page * max_lines; ++line)
-                start = wrap_line(lines[0], start, TEXT_WIDTH);
+                start = wrap_line(lines[0], start, text_width);
+            page_offset = start - body;
         }
         while (*start && count < max_lines) {
-            start = wrap_line(lines[count++], start, TEXT_WIDTH);
+            start = wrap_line(lines[count++], start, text_width);
         }
         if (anchor) text_more = *start != 0;
         int widest = 0;
         for (int j = 0; j < count; ++j) {
-            int w = (int)(width(lines[j]) * 1.1f) + 1;
+            int w = (int)(width(lines[j]) * (2 * body_size)) + 1;
             if (w > widest)
                 widest = w;
         }
         char sender[VIEW_SENDER];
         memcpy(sender, m->sender, sizeof sender);
         if (show_sender) {
-            fit_text(sender, 320);
-            int sender_width = (int)(width(sender) * .96f) + 1;
+            fit_text(sender, 320 * .48f / sender_size);
+            int sender_width = (int)(width(sender) * (2 * sender_size)) + 1;
             if (sender_width > widest) widest = sender_width;
         }
         char author[VIEW_SENDER], excerpt[VIEW_QUOTE + 4];
         if (quoted) {
             snprintf(author, sizeof author, "%s", reply->quote_self ? tr("You") :
                      reply->quote_author[0] ? reply->quote_author : tr("Unknown sender"));
-            fit_text(author, 270);
+            fit_text(author, 270 * .46f / quote_size);
             memcpy(excerpt, reply->quote_text, VIEW_QUOTE);
-            ellipsize(excerpt, sizeof excerpt, 270);
-            int w = (int)(width(author) * .92f) + 12;
+            ellipsize(excerpt, sizeof excerpt, 270 * .46f / quote_size);
+            int w = (int)(width(author) * (2 * quote_size)) + 12;
             if (w > widest) widest = w;
-            w = (int)(width(excerpt) * .92f) + 12;
+            w = (int)(width(excerpt) * (2 * quote_size)) + 12;
             if (w > widest) widest = w;
         }
         int bubble = widest + 22;
         if (bubble < 72)
             bubble = 72;
-        int h = count * LINE_H + 17 + quote_height + (show_sender ? 15 : 0);
+        int h = count * line_height + 17 + quote_height + sender_height;
         // Leave room for the time and delivery ticks on the final line.
         if (count && !has_media && !voice_message) {
-            int with_time = (int)(width(lines[count-1]) * 1.1f) + (m->mine ? 73 : 54);
+            int with_time = (int)(width(lines[count-1]) * (2 * body_size)) + (m->mine ? 73 : 54);
             if (with_time <= 345) {
                 if (bubble < with_time) bubble = with_time;
                 h -= 11;
             }
         }
-        if (voice_message) h = 49 + (show_sender ? 15 : 0);
+        if (voice_message) h = 49 + sender_height;
         if (has_media) {
             if (bubble < media_side + 16) bubble = media_side + 16;
             h += media_side + 6;
@@ -551,16 +567,16 @@ static void top_screen(void) {
         if (m->media_kind == 3) visible_media |= 1u << i;
         int text_y=bottom-h+2;
         if (show_sender) {
-            label(x + 10, text_y, sender, person_color(m->sender), .48f);
-            text_y += 15;
+            label(x + 10, text_y, sender, person_color(m->sender), sender_size);
+            text_y += sender_height;
         }
         if (quoted) {
             const u32 stripe = reply->quote_self ? accent : person_color(author);
-            rounded(x + 6, text_y + 1, bubble - 12, 31, 4,
+            rounded(x + 6, text_y + 1, bubble - 12, quote_height - 4, 4,
                     m->mine ? quote_fill : background);
-            box(x + 6, text_y + 2, 3, 29, stripe);
-            label(x + 16, text_y + 1, author, stripe, .46f);
-            label(x + 16, text_y + 15, excerpt, muted, .46f);
+            box(x + 6, text_y + 2, 3, quote_height - 6, stripe);
+            label(x + 16, text_y + 1, author, stripe, quote_size);
+            label(x + 16, text_y + 15 + font_level * 2, excerpt, muted, quote_size);
             text_y += quote_height;
         }
         if (has_media) {
@@ -605,7 +621,7 @@ static void top_screen(void) {
             }
         }
         for (int j = 0; j < count; ++j)
-            label(x + 10, text_y + LINE_H * j, lines[j], ink, .55f);
+            label(x + 10, text_y + line_height * j, lines[j], ink, body_size);
         bottom -= h + 4;
     }
     const char *status = live.attachment ? "" : live.status;
@@ -626,7 +642,7 @@ static void top_screen(void) {
 
 static void button(int x, int y, int w, const char *s, bool primary) {
     rounded(x + 1, y + 2, w - 2, BUTTON_H - 4, 7, primary ? accent : surface);
-    centered(x, y + 13, w, s, primary ? background : ink, .53f);
+    centered(x, y + 13, w, s, primary ? background : ink, menu_size(.53f));
 }
 
 static unsigned emoji_page, emoji_start;
@@ -1016,27 +1032,30 @@ static void lower_screen(void) {
     if (settings_open) {
         box(0, 0, 320, 30, header);
         bounded_label(12, 5, 66, tr("Back"), light_theme ? header_ink : muted, .53f);
-        centered(78, 2, 164, tr("Settings"), header_ink, .64f);
-        const char *names[] = {tr("Language"), tr("Keyboard"), tr("Theme"), tr("Notifications")};
+        centered(78, 2, 164, tr("Settings"), header_ink, menu_size(.64f));
+        const char *names[] = {tr("Language"), tr("Keyboard"), tr("Theme"), tr("Notifications"), tr("Font size")};
         const char *values[] = {language_name(), system_keyboard ? tr("3DS system") : "Whats3DS",
                                 light_theme ? tr("Light") : tr("Dark"),
-                                lid_alerts() ? tr("With the lid closed") : tr("Off")};
+                                lid_alerts() ? tr("With the lid closed") : tr("Off"),
+                                font_level == FONT_EXTRA ? tr("Extra large") : font_level == FONT_LARGE ? tr("Large") : tr("Default")};
         for (int i=0; i<SETTING_COUNT; i++) {
             int y = SETTING_Y + i*SETTING_STEP;
-            rounded(10, y, 300, SETTING_HEIGHT, 7, surface);
-            bounded_label(20, y+5, 83, names[i], ink, .52f);
-            label(109, y+5, "<", accent, .52f);
-            centered(122, y+5, 160, values[i], ink, .52f);
-            label(287, y+5, ">", accent, .52f);
+            rounded(10, y, 300, SETTING_HEIGHT, 6, i == setting_focus ? selected_row : surface);
+            if (i == setting_focus) box(10, y+3, 3, SETTING_HEIGHT-6, accent);
+            const int baseline = y + 3 - font_level;
+            bounded_label(17, baseline, 103, names[i], ink, menu_size(.52f));
+            label(122, baseline, "<", accent, .52f);
+            centered(137, baseline, 148, values[i], ink, menu_size(.52f));
+            label(289, baseline, ">", accent, .52f);
         }
         const char *prompt = confirm_unlink ? tr("Remove this device from WhatsApp?") :
             settings_error ? settings_error : tr("Linked device");
-        bounded_label(16, 150, 288, prompt, ink, .49f);
+        bounded_label(16, 150, 288, prompt, ink, menu_size(.49f));
         if (unlinking) {
             bounded_label(16, 173, 288, tr("Unlinking device..."), muted, .50f);
         } else {
             rounded(10, UNLINK_Y, 174, UNLINK_HEIGHT, 7, danger);
-            centered(10, UNLINK_Y+4, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .54f);
+            centered(10, UNLINK_Y+4, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, menu_size(.54f));
             if (confirm_unlink) {
                 rounded(190, UNLINK_Y, 120, UNLINK_HEIGHT, 7, surface);
                 centered(190, UNLINK_Y+4, 120, tr("Cancel"), ink, .54f);
@@ -1074,7 +1093,7 @@ static void lower_screen(void) {
         const int w = filter_width();
         for (int i = 0; i < FILTER_COUNT; ++i) {
             const bool active = i == live.filter;
-            centered(i * w, TABS_Y + 3, w, tabs[i], active ? header_action : tab_inactive, .48f);
+            centered(i * w, TABS_Y + 3, w, tabs[i], active ? header_action : tab_inactive, menu_size(.48f));
             if (active) box(i * w + 6, ROW_Y - 4, w - 12, 3, header_action);
         }
         if (live.media_flags & AUDIO_AVAILABLE) {
@@ -1102,8 +1121,10 @@ static void lower_screen(void) {
         avatar(id, 23, y + 18);
         char name[121];
         snprintf(name, sizeof name, "%s", chat_name(c->name));
-        ellipsize(name, sizeof name, 212 / 1.16f);
-        label(44, y + 1, name, ink, .58f);
+        const float name_size = .58f + font_level * .035f;
+        const float preview_size = .47f + font_level * .045f;
+        ellipsize(name, sizeof name, 212 / (2 * name_size));
+        label(44, y + 1 - font_level, name, ink, name_size);
         label(312 - (int)(width(c->stamp) * .88f), y + 3, c->stamp, c->unread ? accent : muted, .44f);
         int right = 312;
         if (c->unread) {
@@ -1127,8 +1148,8 @@ static void lower_screen(void) {
         char preview[2 * VIEW_DRAFT + 1];
         const char *text = media_text(c->preview, preview, sizeof preview);
         if (text != preview) snprintf(preview, sizeof preview, "%s", text);
-        ellipsize(preview, sizeof preview, (right - 46) / .94f);
-        label(44, y + 18, preview, muted, .47f);
+        ellipsize(preview, sizeof preview, (right - 46) / (2 * preview_size));
+        label(44, y + 18, preview, muted, preview_size);
         if (id != live.selected) box(44, y + ROW_H - 1, 268, 1, divider);
     }
     box(0, BAR_Y, 320, 240 - BAR_Y, light_theme ? background : header);
@@ -1353,6 +1374,9 @@ bool link_ui_prepare(void) {
     apply_theme(load_light_theme());
     ui_open=true; editing=false; live_post=false; reply_preview[0]=0;
     text_page=0; text_more=false;
+    font_level=font_load();
+    reflow=false;
+    page_offset=0;
     system_keyboard=keyboard_load_system();
     settings_error=NULL;
     settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
@@ -1444,9 +1468,14 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
         int setting = -1;
         if ((keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= SETTING_Y && (y - SETTING_Y) % SETTING_STEP < SETTING_HEIGHT)
             setting = (y - SETTING_Y) / SETTING_STEP;
-        bool language_tap = setting == 0;
-        if (!unlinking && !confirm_unlink && (language_tap || (keys & (KEY_LEFT | KEY_RIGHT)))) {
-            bool previous = language_tap ? x >= 100 && x < 140 : (keys & KEY_LEFT) != 0;
+        if (!unlinking && !confirm_unlink && (keys & (KEY_UP | KEY_DOWN))) {
+            setting_focus = (setting_focus + SETTING_COUNT + ((keys & KEY_UP) ? -1 : 1)) % SETTING_COUNT;
+            return 2048;
+        }
+        if (keys & (KEY_LEFT | KEY_RIGHT | KEY_A)) setting = setting_focus;
+        if (setting >= 0 && setting < SETTING_COUNT) setting_focus = setting;
+        bool previous = (keys & KEY_LEFT) || ((keys & KEY_TOUCH) && x >= 112 && x < 146);
+        if (!unlinking && !confirm_unlink && setting == 0) {
             settings_error = language_step(previous ? -1 : 1) ? NULL : tr("Could not save language");
             return 2048;
         }
@@ -1466,6 +1495,15 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
         }
         if (!unlinking && !confirm_unlink && setting == 3) {
             settings_error = lid_save_alerts(!lid_alerts()) ? NULL : tr("Could not save notifications");
+            return 2048;
+        }
+        if (!unlinking && !confirm_unlink && setting == 4) {
+            int next = (font_level + FONT_COUNT + (previous ? -1 : 1)) % FONT_COUNT;
+            if (font_save(next)) {
+                font_level = next;
+                settings_error = NULL;
+                reflow = top_dirty = true;
+            } else settings_error = tr("Could not save font size");
             return 2048;
         }
         if (live.can_update && !unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
@@ -1497,6 +1535,7 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
         return keys ? 2048 : 0;
     }
     if ((keys & KEY_TOUCH) && y<TABS_Y && x>=282) {
+        setting_focus=0;
         settings_open=true;
         return 2048;
     }
@@ -1584,6 +1623,7 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
     char local_draft[LIMIT+1];
     if (editing) memcpy(local_draft,active_chat.draft,sizeof local_draft);
     if (memcmp(live.text_cursor, view->text_cursor, sizeof live.text_cursor)) {
+        reflow = false;
         text_page = (view->text_flags & TEXT_FROM_END) ? UINT32_MAX : 0;
         text_more = false;
     }

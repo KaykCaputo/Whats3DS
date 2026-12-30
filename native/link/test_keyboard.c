@@ -1,7 +1,26 @@
 #include <assert.h>
 #include "keyboard.h"
+#include "font_size.h"
 
 int main(void) {
+    assert(font_load() == FONT_DEFAULT);
+    for (int i=0; i<FONT_COUNT; i++) {
+        assert(font_save(i) && font_load() == i);
+        for (int flags=0; flags<8; flags++) {
+            int sender = flags & 1 ? 15 + 2*i : 0;
+            int quote = flags & 2 ? 35 + 4*i : 0;
+            int media = flags & 4 ? 74 : 0;
+            int height = i ? 17 + 2*i : 16;
+            int lines = font_lines(height, sender, quote, media);
+            assert(lines > 0 && lines <= 9 && lines*height + sender + quote + media + 17 <= 179);
+        }
+    }
+    assert(!font_save(FONT_COUNT));
+    FILE *invalid = fopen(font_path, "w");
+    assert(invalid && fputs("1bad", invalid) >= 0 && fclose(invalid) == 0);
+    assert(font_load() == FONT_DEFAULT);
+    assert(font_save(0) && font_load() == FONT_DEFAULT);
+
     assert(!keyboard_load_system());
     assert(keyboard_save_system(true));
     assert(keyboard_load_system());
