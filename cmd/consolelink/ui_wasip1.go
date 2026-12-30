@@ -1280,7 +1280,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			oncePreview = nil
 			viewDirty = true
 		}
-		backgroundReady := !closed && online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
+		urgent := feed.delivery.pending()
+		backgroundReady := !urgent && !closed && online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading && viewer.ctx == nil && !recovering && !composing && !pending && now.After(backgroundAt) && now.Sub(lastInput) >= 2*time.Second
 		idle := backgroundReady && !importing
 		if !expirePending && haveView && !importing && !recovering && !pending && !composing &&
 			viewer.ctx == nil && attachments.mode == attachClosed && !attachments.playing &&
@@ -1318,7 +1319,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			}
 		}
 		manualHistory := key&0x100000 != 0
-		allowedHistory := !closed && haveView && online && viewer.ctx == nil && attachments.mode == attachClosed && !recovering && !composing && !pending &&
+		allowedHistory := (!urgent || manualHistory) && !closed && haveView && online && viewer.ctx == nil && attachments.mode == attachClosed && !recovering && !composing && !pending &&
 			!oncePending && (manualHistory || !importing && !pinSyncPending && !mediaPending && now.Sub(lastInput) >= time.Second)
 		if allowedHistory || manualHistory || feed.waiting {
 			newStatus := feed.step(ctx, s.OldestMessage, now, selected, allowedHistory, manualHistory, historyRequests, historySent)
@@ -1345,9 +1346,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		maintenanceDue := idle && !repairPending && !avatarPending && !mediaPending && !now.Before(maintenanceAt)
 		mediaRetryDue := !previewRetryAt.IsZero() && !now.Before(previewRetryAt) && online && viewer.ctx == nil && !recovering && !pending && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && !oncePending
 		avatarReadDue := !avatarReadAt.IsZero() && !now.Before(avatarReadAt) && viewer.ctx == nil
-		dbChanged := (readVersion != version || retryRead) && !now.Before(nextRead)
-		if !closed && (!composing || dbChanged && !importing) && (!retryRead || !now.Before(nextRead)) &&
+		dbChanged := urgent || (readVersion != version || retryRead) && !now.Before(nextRead)
+		if !closed && (!composing || dbChanged && (!importing || urgent)) && (!retryRead || !now.Before(nextRead)) &&
 			(!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue || mediaRetryDue || avatarReadDue) {
+			sequence := feed.delivery.sequence()
 			viewStarted := time.Now()
 			page, more, err := window.page(ctx, s.ChatPage, version, offset, filter, search, importing)
 			if errors.Is(err, inbox.ErrStorageMemory) {
@@ -1627,7 +1629,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			if pictureEmbedded && mediaPending && !mediaEmbedded && cancelMedia != nil {
 				cancelMedia()
 			}
-			if pictureCandidate.ID != "" && !mediaPending && !oncePending && viewer.ctx == nil &&
+			if !urgent && pictureCandidate.ID != "" && !mediaPending && !oncePending && viewer.ctx == nil &&
 				attachments.mode == attachClosed && !attachments.loading && !attachments.playing {
 				var jobContext context.Context
 				jobContext, cancelMedia = context.WithCancel(ctx)
@@ -1646,7 +1648,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 					}
 				}
 			}
-			avatarsReady := online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading &&
+			avatarsReady := !urgent && online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading &&
 				viewer.ctx == nil && !recovering && !composing && !pending && now.After(avatarsAt) && now.Sub(lastInput) >= 700*time.Millisecond
 			if avatarsReady && pictureCandidate.ID == "" && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
 				jobs <- avatarTarget
@@ -1728,7 +1730,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				}
 			}
 			view.EncodeInto(packet)
-			if scopeChanged || forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
+			submitted := scopeChanged || forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos)
+			if submitted {
 				layoutChat, layoutIDs = selected, scopeIDs
 				layoutRevision++
 				var pixels []byte
@@ -1752,6 +1755,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				lastPhotos, photos = photos, lastPhotos
 				forceDraw = false
 			}
+			feed.delivery.refreshed(sequence, viewStarted, submitted, importing)
 			lastSlots = slots
 			visibleChats = chats
 			elapsed := time.Since(viewStarted)

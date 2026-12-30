@@ -50,7 +50,7 @@ func TestGroupChangesAndNewMessages(t *testing.T) {
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
 	var arrived []string
-	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) }, func(jid string) { arrived = append(arrived, jid) })
+	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) }, func(jid string, _ *events.Message, _ time.Time, _ time.Duration) { arrived = append(arrived, jid) })
 	dispatch := client.DangerousInternals().DispatchEvent
 	name := func() (name string) {
 		if err := db.QueryRow("SELECT name FROM ui_chats WHERE jid=?", group.String()).Scan(&name); err != nil {

@@ -201,7 +201,7 @@ func incoming(e *events.Message) bool {
 }
 
 // AttachInbox registers before connection so early history and messages are not lost.
-func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error), arrived func(jid string)) uint32 {
+func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error), arrived func(string, *events.Message, time.Time, time.Duration)) uint32 {
 	var stickerHistoryMu sync.Mutex
 	var stickerNotification *waE2E.HistorySyncNotification
 	var stickerAccount string
@@ -217,6 +217,8 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 			if !e.Info.Timestamp.IsZero() && e.Info.Timestamp.Unix() < inbox.HistoryCutoff(time.Now()) {
 				return true
 			}
+			started := time.Now()
+			wait := db.Stats().WaitDuration
 			once.Remember(e)
 			var inserted string
 			err = transaction(ctx, db, func(tx *sql.Tx) error {
@@ -224,7 +226,7 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 				return save(ctx, s, tx, c.Store, e, true, &inserted)
 			})
 			if err == nil && inserted != "" && arrived != nil && incoming(e) {
-				arrived(inserted)
+				arrived(inserted, e, started, db.Stats().WaitDuration-wait)
 			}
 		case *events.AppState:
 			if len(e.Index) >= 2 && e.Index[0] == appstate.IndexFavoriteSticker {
@@ -417,11 +419,11 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 						batch = (end - start) / 2
 						continue
 					}
+					runtime.Gosched()
 					if err != nil || end == len(messages) {
 						break
 					}
 					start = end
-					runtime.Gosched()
 				}
 				if err != nil {
 					break

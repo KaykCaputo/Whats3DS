@@ -25,6 +25,7 @@ const historyPageSize = 24
 // One automatic request can be in flight. Unsolicited history is imported by
 // the protocol's single history worker before the next page is requested.
 type historyFeed struct {
+	delivery        deliveryStats
 	resume          chan struct{}
 	importing       atomic.Bool
 	lastBatchMillis atomic.Int64
@@ -128,8 +129,9 @@ func (h *historyFeed) betweenBatches(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	runtime.Gosched()
 	h.collectIfNeeded()
-	if now.Before(h.nextPreview) {
+	if consoleClosed.Load() || h.delivery.pending() && h.batchCount%8 != 0 || now.Before(h.nextPreview) {
 		return
 	}
 	select {

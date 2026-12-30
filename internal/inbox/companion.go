@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"database/sql"
+	"runtime"
 	"time"
 )
 
@@ -36,6 +37,7 @@ SELECT jid FROM ui_chats WHERE account=? AND jid>? ORDER BY jid LIMIT 24)`,
 			return err
 		}
 		after = through.String
+		runtime.Gosched()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -1976,3 +1976,63 @@
 +		case <-cli.ConsoleResume:
 +		}
 +		if ctx.Err() != nil || cli.expectedDisconnect.IsSet() {
+--- a/client.go
++++ b/client.go
+@@ -67 +67 @@
+-	consoleQueuedNodes sync.Map // *waBinary.Node -> int64
++	consoleQueuedNodes sync.Map // *waBinary.Node -> consoleQueuedNode
+@@ -918,4 +918,18 @@
+-func (cli *Client) releaseConsoleNode(node *waBinary.Node) {
+-	if size, ok := cli.consoleQueuedNodes.LoadAndDelete(node); ok {
+-		cli.consoleQueueBytes.Add(-size.(int64))
+-	}
++type consoleQueuedNode struct {
++	size int64
++	at time.Time
++}
++
++type consoleDelivery struct {
++	queued, started time.Time
++	depth int
++}
++type consoleDeliveryKey struct{}
++
++func (cli *Client) releaseConsoleNode(node *waBinary.Node) time.Time {
++	if value, ok := cli.consoleQueuedNodes.LoadAndDelete(node); ok {
++		item := value.(consoleQueuedNode)
++		cli.consoleQueueBytes.Add(-item.size)
++		return item.at
++	}
++	return time.Time{}
+@@ -928 +942,2 @@
+-	until := time.Now().Add(2 * time.Second)
++	queued := time.Now()
++	until := queued.Add(2 * time.Second)
+@@ -934 +949 @@
+-			cli.consoleQueuedNodes.Store(node, size)
++			cli.consoleQueuedNodes.Store(node, consoleQueuedNode{size, queued})
+@@ -1010 +1025 @@
+-			cli.releaseConsoleNode(node)
++			queued := cli.releaseConsoleNode(node)
+@@ -1022 +1037,5 @@
+-				cli.nodeHandlers[node.Tag](evtCtx, node)
++				work := evtCtx
++				if node.Tag == "message" && !queued.IsZero() {
++					work = context.WithValue(work, consoleDeliveryKey{}, consoleDelivery{queued, start, len(queue)})
++				}
++				cli.nodeHandlers[node.Tag](work, node)
+--- a/types/events/events.go
++++ b/types/events/events.go
+@@ -323,0 +324,2 @@
++	ConsoleQueued, ConsoleStarted time.Time
++	ConsoleDepth int
+--- a/message.go
++++ b/message.go
+@@ -290,0 +291,3 @@
++	if timing, ok := ctx.Value(consoleDeliveryKey{}).(consoleDelivery); ok {
++		evt.ConsoleQueued, evt.ConsoleStarted, evt.ConsoleDepth = timing.queued, timing.started, timing.depth
++	}
+@@ -1230,0 +1234,3 @@
++	if timing, ok := ctx.Value(consoleDeliveryKey{}).(consoleDelivery); ok {
++		evt.ConsoleQueued, evt.ConsoleStarted, evt.ConsoleDepth = timing.queued, timing.started, timing.depth
++	}

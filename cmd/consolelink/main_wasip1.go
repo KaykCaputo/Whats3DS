@@ -394,7 +394,11 @@ func run() (result error) {
 		}
 	}
 	once := &whatsapp.OncePhotos{}
-	handler := whatsapp.AttachInbox(ctx, client, db, once, report, alertClosed(ctx, db, client))
+	alert := alertClosed(ctx, db, client)
+	handler := whatsapp.AttachInbox(ctx, client, db, once, report, func(jid string, e *events.Message, start time.Time, wait time.Duration) {
+		feed.delivery.committed(e, start, wait)
+		alert(jid)
+	})
 	defer func() { cancel(); client.Disconnect(); client.RemoveEventHandler(handler) }()
 	if device.ID == nil {
 		err = whatsapp.ConnectWithStatus(ctx, client, func(code string) error {
