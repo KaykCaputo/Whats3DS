@@ -35,7 +35,15 @@ type historyFeed struct {
 	lowMemory       bool
 	batchCount      int
 	startedAt       time.Time
-	finished        chan error
+	finished        chan historyResponse
+	requestID       string
+	sentAt          time.Time
+	stops           [16]historyStop
+	stopIndex       int
+	pages           int
+	advances        int
+	retries         int
+	unconfirmed     bool
 	chat            string
 	anchor          inbox.Message
 	waiting         bool
@@ -53,7 +61,7 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 	h.lowMemory = reserved < 432
 	h.resume = make(chan struct{})
 	c.ConsoleResume = h.resume
-	h.finished = make(chan error, 1)
+	h.finished = make(chan historyResponse, 4)
 	h.budget = make(chan struct{}, 1)
 	h.previewTurn = make(chan chan struct{})
 	c.ConsoleAcquireSyncBudget = h.acquire
@@ -77,7 +85,7 @@ func (h *historyFeed) attach(c *whatsmeow.Client) {
 			notification.GetSyncType(), err == nil, h.batchCount, time.Since(h.startedAt).Milliseconds())
 		if notification.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
 			select {
-			case h.finished <- err:
+			case h.finished <- historyResponse{notification.GetPeerDataRequestSessionID(), err}:
 			default:
 			}
 		}
@@ -210,7 +218,19 @@ func (h *historyFeed) withBudget(ctx context.Context, timeout time.Duration, wor
 	return work(ctx)
 }
 
+type historyStop struct {
+	chat, id string
+	stamp    int64
+	until    time.Time
+}
+
+type historyResponse struct {
+	id  string
+	err error
+}
+
 type historyRequest struct {
+	id     string
 	chat   string
 	anchor inbox.Message
 	err    error
@@ -224,7 +244,7 @@ func requestHistory(ctx context.Context, c *whatsmeow.Client, s inbox.Store, cha
 		return historyRequest{chat: chat, err: err}
 	}
 	if anchor.Stamp <= inbox.HistoryCutoff(time.Now()) {
-		return historyRequest{chat: chat, err: errHistoryWindow}
+		return historyRequest{chat: chat, anchor: anchor, err: errHistoryWindow}
 	}
 	jid, err := types.ParseJID(chat)
 	if err != nil {
@@ -235,72 +255,119 @@ func requestHistory(ctx context.Context, c *whatsmeow.Client, s inbox.Store, cha
 		ID:            anchor.ID,
 		Timestamp:     time.Unix(anchor.Stamp, 0),
 	}, historyPageSize)
-	_, err = c.SendPeerMessage(ctx, msg)
-	return historyRequest{chat, anchor, err}
+	res, err := c.SendPeerMessage(ctx, msg)
+	return historyRequest{res.ID, chat, anchor, err}
 }
 
-func (h *historyFeed) retry(now time.Time) {
+func (h *historyFeed) finishPage(now time.Time, reason string) {
 	h.waiting = false
+	fmt.Printf("History page: reason=%s requests=%d advanced=%d retries=%d ms=%d\n", reason, h.pages, h.advances, h.retries, now.Sub(h.sentAt).Milliseconds())
+}
+
+func (h *historyFeed) retry(now time.Time, reason string) {
+	h.retries++
+	h.finishPage(now, reason)
+	if h.requestedChat != h.chat {
+		return
+	}
 	h.retryDelay = min(time.Minute, max(4*time.Second, 2*h.retryDelay))
 	h.next = now.Add(h.retryDelay)
 }
 
-func (h *historyFeed) step(ctx context.Context, s inbox.Store, now time.Time, chat string, online, manual bool, requests chan<- string, sent <-chan historyRequest) string {
-	if h.chat != chat {
+func (h *historyFeed) pause(now time.Time, reason string) {
+	h.finishPage(now, reason)
+	h.exhausted = true
+	h.next = now.Add(2 * time.Minute)
+	h.stops[h.stopIndex] = historyStop{h.chat, h.anchor.ID, h.anchor.Stamp, h.next}
+	h.stopIndex = (h.stopIndex + 1) % len(h.stops)
+}
+
+func (h *historyFeed) step(ctx context.Context, lookup func(context.Context, string) (inbox.Message, error), now time.Time, chat string, online, manual bool, requests chan<- string, sent <-chan historyRequest) string {
+	if h.chat != chat || manual {
 		h.chat, h.exhausted, h.next, h.retryDelay = chat, false, now.Add(time.Second), 0
+		if manual {
+			h.next = now
+		}
+		for i, stop := range h.stops {
+			if chat == "" || stop.chat != chat {
+				continue
+			}
+			h.stops[i] = historyStop{}
+			if !manual && now.Before(stop.until) {
+				oldest, err := lookup(ctx, chat)
+				if err == nil && oldest.ID == stop.id && oldest.Stamp == stop.stamp {
+					h.stops[i] = stop
+					h.exhausted, h.next = true, stop.until
+				}
+			}
+		}
 	}
-	if manual {
-		h.exhausted, h.next, h.retryDelay = false, now, 0
+	if !now.Before(h.next) {
+		h.exhausted = false
 	}
 	select {
 	case result := <-sent:
-		if result.err != nil && result.chat != h.chat {
-			h.waiting = false
-		} else if errors.Is(result.err, errHistoryWindow) {
-			h.waiting, h.exhausted = false, true
+		h.anchor, h.requestID = result.anchor, result.id
+		if errors.Is(result.err, errHistoryWindow) && result.chat == chat {
+			h.pause(now, "retention")
 		} else if result.err != nil {
-			h.retry(now)
+			h.retry(now, "send")
 			if manual && errors.Is(result.err, sql.ErrNoRows) {
 				return "Waiting for the first message"
 			}
 		} else {
-			h.anchor = result.anchor
 			h.deadline = now.Add(40 * time.Second)
 		}
 	default:
 	}
-	select {
-	case err := <-h.finished:
-		if h.waiting {
-			h.response, h.responseErr = true, err
+	if !h.waiting || !h.deadline.IsZero() {
+		select {
+		case response := <-h.finished:
+			if h.waiting {
+				if h.requestID != "" && response.id == h.requestID {
+					h.response, h.responseErr = true, response.err
+				} else {
+					h.unconfirmed = true
+				}
+			}
+		default:
 		}
-	default:
 	}
-	if h.waiting && h.response && h.anchor.ID != "" {
-		if h.requestedChat != h.chat {
-			h.waiting = false
+	expired := !h.deadline.IsZero() && !now.Before(h.deadline)
+	if h.waiting && h.anchor.ID != "" && (h.response || h.unconfirmed || expired) {
+		if h.requestedChat != chat {
+			if h.response || expired {
+				h.finishPage(now, "switched")
+			}
 		} else {
-			oldest, dbErr := s.OldestMessage(ctx, h.chat)
-			advanced := dbErr == nil && (oldest.Stamp < h.anchor.Stamp ||
-				oldest.Stamp == h.anchor.Stamp && oldest.ID < h.anchor.ID)
-			if h.responseErr != nil || dbErr != nil {
-				h.retry(now)
-			} else {
-				h.waiting, h.exhausted, h.retryDelay = false, !advanced, 0
-				h.next = now.Add(350 * time.Millisecond)
+			oldest, err := lookup(ctx, chat)
+			switch {
+			case err != nil:
+				h.retry(now, "storage")
+			case oldest.Stamp < h.anchor.Stamp || oldest.Stamp == h.anchor.Stamp && oldest.ID < h.anchor.ID:
+				h.advances++
+				h.finishPage(now, "advanced")
+				h.next, h.retryDelay = now.Add(350*time.Millisecond), 0
+			case h.response && h.responseErr != nil:
+				h.retry(now, "import")
+			case h.response:
+				h.pause(now, "unchanged")
+			case expired:
+				h.retry(now, "timeout")
 			}
 		}
-	}
-
-	if h.waiting && !h.deadline.IsZero() && now.After(h.deadline) {
-		h.retry(now)
+		h.unconfirmed = false
 	}
 	if online && chat != "" && !h.waiting && !h.exhausted && !h.importing.Load() && !now.Before(h.next) {
-		requests <- chat
-		h.waiting, h.response, h.anchor, h.deadline = true, false, inbox.Message{}, time.Time{}
-		h.requestedChat = chat
+		select {
+		case requests <- chat:
+			h.waiting, h.response, h.anchor, h.deadline = true, false, inbox.Message{}, time.Time{}
+			h.requestedChat, h.sentAt = chat, now
+			h.pages++
+		default:
+		}
 	}
-	if h.waiting {
+	if h.waiting && h.requestedChat == chat {
 		return "Loading older messages..."
 	}
 	return ""

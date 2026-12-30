@@ -1321,7 +1321,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		allowedHistory := !closed && haveView && online && viewer.ctx == nil && attachments.mode == attachClosed && !recovering && !composing && !pending &&
 			!oncePending && (manualHistory || !importing && !pinSyncPending && !mediaPending && now.Sub(lastInput) >= time.Second)
 		if allowedHistory || manualHistory || feed.waiting {
-			newStatus := feed.step(ctx, s, now, selected, allowedHistory, manualHistory, historyRequests, historySent)
+			newStatus := feed.step(ctx, s.OldestMessage, now, selected, allowedHistory, manualHistory, historyRequests, historySent)
 			if newStatus != historyStatus {
 				historyStatus = newStatus
 				viewDirty = true

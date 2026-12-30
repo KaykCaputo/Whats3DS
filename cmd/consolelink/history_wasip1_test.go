@@ -15,7 +15,9 @@ func TestHistoryRetriesWithoutReopening(t *testing.T) {
 		requests := make(chan string, 1)
 		sent := make(chan historyRequest, 1)
 		now := time.Unix(100, 0)
-		step := func() { h.step(t.Context(), inbox.Store{}, now, "chat", true, false, requests, sent) }
+		step := func() {
+			h.step(t.Context(), func(context.Context, string) (inbox.Message, error) { return inbox.Message{ID: "oldest"}, nil }, now, "chat", true, false, requests, sent)
+		}
 		step()
 		<-requests
 		now = now.Add(time.Minute)
@@ -106,11 +108,11 @@ func TestHistoryRequestsFirstPageAfterShortIdle(t *testing.T) {
 	requests := make(chan string, 1)
 	sent := make(chan historyRequest)
 	now := time.Unix(100, 0)
-	h.step(t.Context(), inbox.Store{}, now, "chat", true, false, requests, sent)
+	h.step(t.Context(), nil, now, "chat", true, false, requests, sent)
 	if len(requests) != 0 {
 		t.Fatal("changing chats requested history immediately")
 	}
-	h.step(t.Context(), inbox.Store{}, now.Add(time.Second), "chat", true, false, requests, sent)
+	h.step(t.Context(), nil, now.Add(time.Second), "chat", true, false, requests, sent)
 	select {
 	case got := <-requests:
 		if got != "chat" {
@@ -142,5 +144,68 @@ func TestHistoryBatchStatus(t *testing.T) {
 	}
 	if got := connectionStatus(true, false, false, false, 12, ""); got != "Connected" {
 		t.Fatal(got)
+	}
+}
+
+func TestHistoryCorrelatesPagesAndCachesOnlyConfirmedStops(t *testing.T) {
+	h := historyFeed{finished: make(chan historyResponse, 1)}
+	now := time.Now()
+	req := make(chan string, 1)
+	sent := make(chan historyRequest, 1)
+	anchor := inbox.Message{ID: "b", Stamp: 100}
+	step := func(chat string, manual bool) {
+		h.step(t.Context(), func(context.Context, string) (inbox.Message, error) { return anchor, nil }, now, chat, true, manual, req, sent)
+	}
+	step("a", true)
+	if len(req) != 1 {
+		t.Fatal("manual page")
+	}
+	sent <- historyRequest{id: "first", chat: <-req, anchor: anchor}
+	h.finished <- historyResponse{id: "late"}
+	step("a", false)
+	if !h.waiting || h.exhausted {
+		t.Fatal("late reply ended page")
+	}
+	anchor.ID = "a"
+	h.finished <- historyResponse{}
+	step("a", false)
+	if h.waiting || h.exhausted || h.advances != 1 {
+		t.Fatal("missed progress at equal timestamp")
+	}
+	now = now.Add(time.Second)
+	step("a", false)
+	if len(req) != 1 {
+		t.Fatal("page after progress")
+	}
+	sent <- historyRequest{id: "second", chat: <-req, anchor: anchor}
+	h.finished <- historyResponse{id: "second"}
+	step("a", false)
+	if !h.exhausted {
+		t.Fatal("matching response without progress")
+	}
+	for range 5 {
+		step("b", false)
+		step("a", false)
+		now = now.Add(2 * time.Second)
+		step("a", false)
+		if !h.exhausted || len(req) != 0 {
+			t.Fatal("forgot unchanged anchor")
+		}
+	}
+	anchor.Stamp--
+	step("b", false)
+	step("a", false)
+	if h.exhausted {
+		t.Fatal("new local anchor ignored")
+	}
+	step("a", true)
+	if len(req) != 1 {
+		t.Fatal("manual retry")
+	}
+	sent <- historyRequest{id: "third", chat: <-req, anchor: anchor}
+	h.finished <- historyResponse{id: "third"}
+	step("b", false)
+	if h.exhausted || h.waiting {
+		t.Fatal("response crossed chats")
 	}
 }
