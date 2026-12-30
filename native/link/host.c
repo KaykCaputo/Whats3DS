@@ -818,8 +818,13 @@ U32 i3_ctr9_lidclosed(wasmModuleInstance *i) {
     transport_resumed = false;
     return state;
 }
-void i3_ctr6_notify(wasmModuleInstance *i, U32 ptr, U32 len, U32 chat) {
-    lid_notify((const char *)link_buffer(i, ptr, len), len, chat);
+U32 i3_ctr11_notifyflags(wasmModuleInstance *i) {
+    (void)i;
+    return lid_notify_flags();
+}
+U32 i3_ctr6_notify(wasmModuleInstance *i, U32 ptr, U32 len, U32 chat, U32 unread, U32 text, U32 size) {
+    return lid_notify((const char *)link_buffer(i, ptr, len), len, chat, unread,
+                      (const char *)link_buffer(i, text, size), size);
 }
 static bool should_relink;
 void i3_ctr6_relink(wasmModuleInstance *i) { should_relink = true; }

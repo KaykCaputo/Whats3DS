@@ -660,7 +660,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 	wasOnline, wasImporting, wasStale := false, false, false
 	var namesAt time.Time
 	namedSoon := make(map[string]bool)
-	lastPoll := time.Now()
+	holdUnread := false
 	var lastReset time.Time
 	for ctx.Err() == nil {
 		key := input()
@@ -676,6 +676,24 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		reopened := consoleClosed.Swap(closed) && !closed
 		online := c.IsConnected() && c.IsLoggedIn()
 		poll := time.Now()
+		feed.alerts.flush(ctx, s, poll)
+		if closed {
+			if cancelMedia != nil {
+				cancelMedia()
+				cancelMedia = nil
+			}
+			if viewer.video && viewer.state == videoPlaying && videoFile(videoPoll) == uint32(videoPlaying) {
+				viewer.playback(true)
+			}
+		}
+		if closed || reopened || resumed {
+			holdUnread = true
+			if attachments.playing && !attachments.paused {
+				attachments.togglePlayer()
+			}
+		} else if key != 0 && viewer.ctx == nil && !composing {
+			holdUnread = false
+		}
 		if reopened || resumed {
 			lastInput, viewDirty, nextRead = poll, true, time.Time{}
 			if !online && !c.IsConnected() {
@@ -683,14 +701,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				case feed.resume <- struct{}{}:
 				default:
 				}
-			} else if resumed && online && (missedHeartbeat.Load() || poll.Sub(lastPoll) > 30*time.Second) && poll.Sub(lastReset) > 30*time.Second {
+			} else if resumed && online && missedHeartbeat.Load() && poll.Sub(lastReset) > 30*time.Second {
 				lastReset = poll
 				c.ResetConnection()
 				online = false
 			}
 			fmt.Printf("Resume: apt=%t online=%t reset=%t\n", resumed, online, lastReset == poll)
 		}
-		lastPoll = poll
 		ack := key != 0 && key != 512
 		forceDraw = forceDraw || ack
 		if message, changed := attachments.tick(); changed {
@@ -1423,7 +1440,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 					inbox.PutViewAvatar(photos, inbox.ViewRows+inbox.ViewMessages, photo)
 				}
 				// Keep the unread-filtered row visible while browsing it.
-				if visible >= 0 && ch.Unread > 0 && filter != 1 && !closed {
+				if visible >= 0 && ch.Unread > 0 && filter != 1 && !closed && !holdUnread && viewer.ctx == nil {
 					if err := s.Read(ctx, selected); errors.Is(err, inbox.ErrStorageMemory) {
 						retryReading()
 						continue

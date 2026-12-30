@@ -25,6 +25,7 @@ const historyPageSize = 24
 // One automatic request can be in flight. Unsolicited history is imported by
 // the protocol's single history worker before the next page is requested.
 type historyFeed struct {
+	alerts          alertQueue
 	delivery        deliveryStats
 	resume          chan struct{}
 	importing       atomic.Bool

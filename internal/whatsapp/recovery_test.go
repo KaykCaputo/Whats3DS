@@ -131,3 +131,45 @@ func TestRevocationDeletesProtocolStateAndKeepsLocalInbox(t *testing.T) {
 		t.Fatal("lost local message after device removal")
 	}
 }
+
+func TestSavedDeviceSurvivesReopenAndInterruptedUpdate(t *testing.T) {
+	path := t.TempDir() + "/device.sqlite?_foreign_keys=on&_synchronous=FULL"
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := types.NewJID("123", types.DefaultUserServer)
+	id.Device = 1
+	for i := 0; i < 3; i++ {
+		db, err := sql.Open("sqlite3", path)
+		must(err)
+		db.SetMaxOpenConns(1)
+		store := sqlstore.NewWithDB(db, "sqlite3", nil)
+		must(store.Upgrade(ctx))
+		device, err := store.GetFirstDevice(ctx)
+		must(err)
+		if i == 0 {
+			device.ID = &id
+			device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+			must(device.Save(ctx))
+			must(device.Sessions.PutSession(ctx, "fixture", []byte{1}))
+		} else {
+			if device.ID == nil || *device.ID != id {
+				t.Fatal("device not restored")
+			}
+			data, err := device.Sessions.GetSession(ctx, "fixture")
+			must(err)
+			if len(data) != 1 || data[0] != 1 {
+				t.Fatal("session not restored")
+			}
+		}
+		if i == 1 {
+			_, err = db.Exec("BEGIN IMMEDIATE; DELETE FROM whatsmeow_device")
+			must(err)
+		}
+		must(db.Close())
+	}
+}

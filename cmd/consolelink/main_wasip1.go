@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
@@ -336,8 +337,14 @@ func run() (result error) {
 	ctx, stopSession := context.WithCancelCause(ctx)
 	defer stopSession(nil)
 	client.BackgroundEventCtx = ctx
+	var health transportHealth
+	client.ConsoleHeartbeat = health.heartbeat
+	client.ConsoleRetryDelay = health.retry
+	var logMu sync.Mutex
 	var lastAuth, lastDisconnect, lastPassive, lastRetry time.Time
 	logState := func(last *time.Time, state string) {
+		logMu.Lock()
+		defer logMu.Unlock()
 		if time.Since(*last) >= 30*time.Second {
 			fmt.Println("Session:", state)
 			*last = time.Now()
@@ -356,6 +363,7 @@ func run() (result error) {
 		}
 		switch event.(type) {
 		case *events.Connected:
+			health.connected()
 			logState(&lastAuth, "authenticated")
 		case *events.Disconnected:
 			logState(&lastDisconnect, "transport disconnected")
@@ -394,12 +402,30 @@ func run() (result error) {
 		}
 	}
 	once := &whatsapp.OncePhotos{}
-	alert := alertClosed(ctx, db, client)
+	feed.alerts.seed = maphash.MakeSeed()
 	handler := whatsapp.AttachInbox(ctx, client, db, once, report, func(jid string, e *events.Message, start time.Time, wait time.Duration) {
 		feed.delivery.committed(e, start, wait)
-		alert(jid)
+		if flags := notifyFlags(); flags != 0 {
+			preview := ""
+			if flags&2 != 0 {
+				preview = previewText(e)
+			}
+			feed.alerts.add(jid, preview, time.Now())
+		}
 	})
 	defer func() { cancel(); client.Disconnect(); client.RemoveEventHandler(handler) }()
+	client.AutoReconnectHook = func(err error) bool {
+		logState(&lastRetry, "reconnect failed")
+		if ctx.Err() != nil {
+			return false
+		}
+		var failure connectError
+		if errors.As(err, &failure) && !retryableTLS(err) {
+			report(failure)
+			return false
+		}
+		return true
+	}
 	if device.ID == nil {
 		err = whatsapp.ConnectWithStatus(ctx, client, func(code string) error {
 			if code == "" {
@@ -431,18 +457,6 @@ func run() (result error) {
 		}
 	} else {
 		client.InitialAutoReconnect = true
-		client.AutoReconnectHook = func(err error) bool {
-			logState(&lastRetry, "reconnect failed")
-			if ctx.Err() != nil {
-				return false
-			}
-			var failure connectError
-			if errors.As(err, &failure) && !retryableTLS(err) {
-				report(failure)
-				return false
-			}
-			return true
-		}
 		go func() {
 			if err := client.ConnectContext(ctx); err != nil && ctx.Err() == nil {
 				var failure connectError

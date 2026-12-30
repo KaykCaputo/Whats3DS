@@ -63,7 +63,8 @@ static bool live_post, search_editing, search_submit;
 static char reply_preview[VIEW_BODY_BYTES + VIEW_SENDER + 128];
 static const char *settings_error;
 static bool system_keyboard;
-static bool settings_open, confirm_unlink, unlinking;
+static int notification_focus;
+static bool notifications_open, settings_open, confirm_unlink, unlinking;
 static int font_level, setting_focus;
 static size_t page_offset;
 static bool reflow;
@@ -1113,6 +1114,71 @@ static uint32_t video_input(uint32_t keys, int x, int y) {
     return 2048;
 }
 
+static const char *notification_mode(unsigned flags) {
+    switch (flags & ALERT_MODE) {
+        case ALERT_OPEN: return tr("While open");
+        case ALERT_CLOSED: return tr("With the lid closed");
+        default: return tr("Off");
+    }
+}
+
+static bool notification_available(int row, unsigned flags) {
+    unsigned services = lid_services();
+    if (row == 0) return services & (ALERT_LED|ALERT_NEWS);
+    if (row == 1) return services & ALERT_NEWS;
+    if (row == 2) return services & ALERT_LED;
+    return (flags & services & ALERT_NEWS) != 0;
+}
+
+static const unsigned notification_bits[] = {ALERT_MODE, ALERT_NEWS, ALERT_LED, ALERT_TEXT};
+
+static void notification_panel(void) {
+    unsigned flags = lid_settings();
+    const char *labels[] = {"Notifications","HOME Menu","Notification LED","Show message text"};
+    for (int i=0; i<4; ++i) {
+        int y=36+i*38;
+        bool available = notification_available(i,flags);
+        const char *value = i ? tr(flags & notification_bits[i] ? "Yes" : "No") : notification_mode(flags);
+        rounded(10,y,300,34,7,i==notification_focus ? selected_row : surface);
+        if (i==notification_focus) box(10,y+5,3,24,accent);
+        bounded_label(18,y+7,132,tr(labels[i]),available ? ink : muted,menu_size(.49f));
+        centered(152,y+7,154,available ? value : "-",available ? accent : muted,menu_size(.50f));
+    }
+    const char *note = (flags & ALERT_MODE)==ALERT_CLOSED ? "Keeps Wi-Fi on. Uses more battery." :
+                       "Delivery pauses at HOME.";
+    centered(6,191,308,settings_error ? settings_error : tr(note),muted,menu_size(.46f));
+    if ((flags & ALERT_MODE)==ALERT_CLOSED) centered(6,212,308,tr("Delivery pauses at HOME."),muted,menu_size(.46f));
+}
+
+static uint32_t notification_input(uint32_t keys, int x, int y) {
+    bool touch=keys & KEY_TOUCH;
+    if ((keys & KEY_B) || (touch && y<30)) {
+        notifications_open=false;
+        settings_error=NULL;
+        return 2048;
+    }
+    if (keys & (KEY_UP|KEY_DOWN)) {
+        notification_focus=(notification_focus+(keys & KEY_UP ? 3 : 1))%4;
+        return 2048;
+    }
+    if (touch && y>=36 && y<188) notification_focus=(y-36)/38;
+    else if (!(keys & (KEY_LEFT|KEY_RIGHT|KEY_A))) return 0;
+    unsigned flags=lid_settings();
+    if (!notification_available(notification_focus,flags)) return 2048;
+    if (notification_focus==0) {
+        unsigned choices = (lid_services() & ALERT_CLOSED) ? 3 : 2;
+        unsigned mode = ((flags & ALERT_MODE) + ((keys & KEY_LEFT) ? choices-1 : 1))%choices;
+        flags = (flags & ~ALERT_MODE) | mode;
+        if (mode && !(flags & lid_services() & (ALERT_NEWS|ALERT_LED))) flags |= lid_services() & (ALERT_NEWS|ALERT_LED);
+    } else {
+        flags ^= notification_bits[notification_focus];
+        if (!(flags & ALERT_NEWS)) flags &= ~ALERT_TEXT;
+        if (!(flags & lid_services() & (ALERT_NEWS|ALERT_LED))) flags &= ~ALERT_MODE;
+    }
+    settings_error = lid_save_alerts(flags) ? NULL : tr("Could not save notifications");
+    return 2048;
+}
+
 static void lower_screen(void) {
     if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) { search_screen(); return; }
     if(live.attachment){attachment_screen();return;}
@@ -1130,11 +1196,12 @@ static void lower_screen(void) {
     if (settings_open) {
         box(0, 0, 320, 30, header);
         bounded_label(12, 5, 66, tr("Back"), light_theme ? header_ink : muted, .53f);
-        centered(78, 2, 164, tr("Settings"), header_ink, menu_size(.64f));
+        centered(78, 2, 164, tr(notifications_open ? "Notifications" : "Settings"), header_ink, menu_size(.64f));
+        if (notifications_open) { notification_panel(); return; }
         const char *names[] = {tr("Language"), tr("Keyboard"), tr("Theme"), tr("Notifications"), tr("Font size")};
         const char *values[] = {language_name(), system_keyboard ? tr("3DS system") : "Whats3DS",
                                 light_theme ? tr("Light") : tr("Dark"),
-                                lid_alerts() ? tr("With the lid closed") : tr("Off"),
+                                notification_mode(lid_settings()),
                                 font_level == FONT_EXTRA ? tr("Extra large") : font_level == FONT_LARGE ? tr("Large") : tr("Default")};
         for (int i=0; i<SETTING_COUNT; i++) {
             int y = SETTING_Y + i*SETTING_STEP;
@@ -1477,7 +1544,7 @@ bool link_ui_prepare(void) {
     page_offset=0;
     system_keyboard=keyboard_load_system();
     settings_error=NULL;
-    settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
+    notifications_open=settings_open=confirm_unlink=unlinking=search_editing=search_submit=false;
     search_menu=false; message_query[0]=0;
     search_query[0]=search_input[0]=0; composed[0]=0; live_busy=false; photos_pending=false;
     return true;
@@ -1574,6 +1641,7 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
     }
     if (!editing && !settings_open && (keys & KEY_SELECT)) return 0x100000;
     if (settings_open) {
+        if (notifications_open) return notification_input(keys,x,y);
         if ((keys & KEY_B) || ((keys & KEY_TOUCH) && y<30 && x<90)) {
             if (confirm_unlink) confirm_unlink=false;
             else settings_open=false;
@@ -1608,7 +1676,9 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
             return 2048;
         }
         if (!unlinking && !confirm_unlink && setting == 3) {
-            settings_error = lid_save_alerts(!lid_alerts()) ? NULL : tr("Could not save notifications");
+            notifications_open=true;
+            notification_focus=0;
+            settings_error=NULL;
             return 2048;
         }
         if (!unlinking && !confirm_unlink && setting == 4) {

@@ -59,13 +59,13 @@ func (g *groupNames) run(ctx context.Context, c *whatsmeow.Client, s inbox.Store
 		groups, err := s.UnnamedGroups(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
-				fmt.Printf("Find unnamed groups: %v\n", err)
+				fmt.Printf("Find unnamed groups: %T\n", err)
 			}
 			continue
 		}
 		var named, missing int
 		for _, jid := range g.next(groups, time.Now()) {
-			if ctx.Err() != nil || !c.IsLoggedIn() {
+			if ctx.Err() != nil || consoleClosed.Load() || !c.IsLoggedIn() {
 				break
 			}
 			var result error

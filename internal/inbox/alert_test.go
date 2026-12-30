@@ -93,7 +93,7 @@ INSERT INTO whatsmeow_chat_settings(our_jid,chat_jid,muted_until,archived) VALUE
 		"forever@g.us": "", "later@g.us": "", "over@g.us": UnnamedGroup, "archived@g.us": "",
 		"lid@s.whatsapp.net": "", "77@lid": "", "ana@s.whatsapp.net": "Ana", "88@lid": "Ana", "nobody@g.us": "",
 	} {
-		if got, err := s.AlertName(ctx, jid, 1000); err != nil || got != want {
+		if got, count, err := s.Alert(ctx, jid, 1000); err != nil || got != want || (count > 0) != (want != "") {
 			t.Errorf("%s: alert %q, %v; want %q", jid, got, err, want)
 		}
 	}

@@ -2036,3 +2036,89 @@
 +	if timing, ok := ctx.Value(consoleDeliveryKey{}).(consoleDelivery); ok {
 +		evt.ConsoleQueued, evt.ConsoleStarted, evt.ConsoleDepth = timing.queued, timing.started, timing.depth
 +	}
+--- a/client.go
++++ b/client.go
+@@ -65,0 +66,4 @@
++	ConsoleRetryDelay func(int) time.Duration
++	ConsoleHeartbeat func(bool, time.Duration)
++	consoleReconnect sync.Mutex
++	consoleAttempts sync.Mutex
+@@ -676 +680,5 @@
+-	// TODO wait for handler queue to close here?
++	cli.consoleReconnect.Lock()
++	defer cli.consoleReconnect.Unlock()
++	if ctx.Err() != nil || cli.isExpectedDisconnect() || cli.IsConnected() {
++		return
++	}
+@@ -678 +686,8 @@
+-		autoReconnectDelay := time.Duration(cli.AutoReconnectErrors) * 2 * time.Second
++		cli.consoleAttempts.Lock()
++		attempt := cli.AutoReconnectErrors
++		cli.AutoReconnectErrors++
++		cli.consoleAttempts.Unlock()
++		autoReconnectDelay := time.Duration(attempt) * 2 * time.Second
++		if cli.ConsoleRetryDelay != nil {
++			autoReconnectDelay = cli.ConsoleRetryDelay(attempt)
++		}
+@@ -680 +694,0 @@
+-		cli.AutoReconnectErrors++
+--- a/connectionevents.go
++++ b/connectionevents.go
+@@ -164,0 +165 @@
++	cli.consoleAttempts.Lock()
+@@ -165,0 +167 @@
++	cli.consoleAttempts.Unlock()
+--- a/keepalive.go
++++ b/keepalive.go
+@@ -37,0 +38 @@
++			started := time.Now()
+@@ -39 +40,4 @@
+-			if !shouldContinue {
++			if cli.ConsoleHeartbeat != nil && shouldContinue {
++				cli.ConsoleHeartbeat(isSuccess, time.Since(started))
++			}
++			if !shouldContinue || connCtx.Err() != nil {
+@@ -72,0 +77 @@
++	defer cli.forgetConsoleHeartbeat(id)
+@@ -80,3 +85,5 @@
+-	case <-respCh:
+-		// All good
+-		return true, true
++	case response := <-respCh:
++		if response == nil || response == xmlStreamEndNode {
++			return false, false
++		}
++		return response.Tag == "iq", true
+@@ -97,0 +105,6 @@
++
++func (cli *Client) forgetConsoleHeartbeat(id string) {
++	cli.responseWaitersLock.Lock()
++	delete(cli.responseWaiters, id)
++	cli.responseWaitersLock.Unlock()
++}
+--- /dev/null
++++ b/console_heartbeat_test.go
+@@ -0,0 +1,23 @@
++package whatsmeow
++
++import (
++	"testing"
++	"time"
++
++	waBinary "go.mau.fi/whatsmeow/binary"
++)
++
++func TestConsoleHeartbeatCleanup(t *testing.T) {
++	cli := &Client{responseWaiters: make(map[string]chan<- *waBinary.Node)}
++	other := cli.waitResponse("other")
++	for i := 0; i < 1000; i++ {
++		cli.waitResponse("probe")
++		cli.forgetConsoleHeartbeat("probe")
++	}
++	if len(cli.responseWaiters) != 1 || cli.responseWaiters["other"] != other {
++		t.Fatal("stale heartbeat or lost unrelated request")
++	}
++	if KeepAliveIntervalMin != 20*time.Second || KeepAliveIntervalMax != 30*time.Second || KeepAliveResponseDeadline != 10*time.Second {
++		t.Fatal("heartbeat timing changed")
++	}
++}
